@@ -21,7 +21,7 @@ import shutil
 import sys
 import zipfile
 
-VERSION = '1.3.1'
+VERSION = '1.3.2'
 TOP_FILES = [
     'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
     '.gitignore', 'requirements.txt', 'config.py', 'core.py',

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# 开源版 GUI exe（k-boost-cmyk v1.3.1）
+# 开源版 GUI exe（k-boost-cmyk v1.3.2）
 # 平台：Windows x64（纯 CPU 版；spec 里 exclude 了 torch）
 # 关键：**不打包 ICC、不打包 LUT**（用户自备 ICC，首次运行现场构建 LUT 到 exe 旁的 luts/）
 # 唯一随包的数据文件是 lcms2 运行时 DLL（MIT 许可，可自由再分发）。
