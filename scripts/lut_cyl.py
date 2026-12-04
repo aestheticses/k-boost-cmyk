@@ -155,7 +155,7 @@ def _check_lo_fp(lo, fp_now, verbose):
         print('  lo LUT 指纹校验通过（icc %s…）' % str(fp_lo.get('icc_md5', ''))[:8], flush=True)
 
 
-def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None):
+def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None, progress=None):
     """lo 路径 K 搜索（v5.13ac）：粗扫 0.05 + 局部细扫 0.01。
 
     旧实现对每点按 1%（94 档）全扫 [0, cap]，取「de≤DE_TOL 中 TAC 最小」→ 476 s。
@@ -196,6 +196,8 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None):
         if better_de.any():
             coarse_de[better_de] = de_c[better_de]
             coarse_center[better_de] = idx_c[better_de]
+        if progress:
+            progress('lo_coarse', ci + 1, n_coarse)
         if verbose:
             print('  lo 粗扫 %d/%d  %.0fs' % (ci + 1, n_coarse, _t.time() - t0), flush=True)
     best_ok_tac = np.full(Np, np.inf)
@@ -219,6 +221,8 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None):
         if better.any():
             best_ok_tac[better] = tac_i[better]; best_ok_k[better] = k_t_i[better]
             best_ok_cmy[better] = cmy_i[better]
+        if progress:
+            progress('lo_fine', fi + 1, n_fine)
         if verbose:
             print('  lo 细扫 %d/%d  %.0fs' % (fi + 1, n_fine, _t.time() - t0), flush=True)
     has_ok = np.isfinite(best_ok_tac)
@@ -231,7 +235,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None):
 
 
 def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, lo_path=None,
-              tac_base=3.20, tac_top=3.30, k_max=None, cfg=None):
+              tac_base=3.20, tac_top=3.30, k_max=None, cfg=None, progress=None):
     """构建柱坐标 LUT。which: 'lo' / 'hi'。
 
     kb      : 已构造的 KBooster（目标 ICC 由它决定）；None 时用 core 的默认目标（Japan）。
@@ -248,6 +252,14 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     import lut_cmyk as L
     import core
     kmax = L.K_MAX if k_max is None else float(k_max)
+
+    def _rep(frac, stage):
+        """进度上报（0~1）。progress=None 时完全无副作用。"""
+        if progress is not None:
+            try:
+                progress(max(0.0, min(1.0, float(frac))), stage)
+            except Exception:
+                pass
     # 构建期参数（v1.3.2 接线）：cfg=None 时全部回退模块常量，构建结果与旧版逐位相同
     de_tol = L.DE_TOL if cfg is None else float(cfg.de_tol)
     wood_on = L.WOOD_F_ENABLE if cfg is None else bool(cfg.wood_guard)
@@ -269,6 +281,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     nL2, nC, nH2 = lab3.shape[:3]
     lab = lab3.reshape(-1, 3)
     Np = len(lab)
+    _rep(0.03, '网格')
     if verbose:
         print('柱坐标网格 %d × %d × %d = %d 点 (h 间隔 %.2f°~%.2f°)' % (
             nL2, nC, nH2, Np, np.diff(hg).min(), np.diff(hg).max()), flush=True)
@@ -348,6 +361,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             back = kb._cmyk2lab(np.concatenate([cmy, ke[:, None]], 1))
             return _score(back, ke, idx), cmy, de, ke
 
+        _rep(0.66, 'hi 爬山')
         _all = np.arange(Np)
         SA, cmyA, deA, keA = _eval(kA, c0[:, :3], _all)
         SB, cmyB, deB, keB = _eval(kB, c0[:, :3], _all)
@@ -403,6 +417,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         cmy_cur = np.where(use1[:, None], cmy1, cmy2)
         de_cur = np.where(use1, de1, de2)
         ke_cur = np.where(use1, ke1, ke2)
+        _rep(0.78, 'hi 爬山')
         best_S = S_cur
         best_S_k = ke_cur          # v5.13r：存掺入 K0 之后的 K
         best_S_cmy = cmy_cur
@@ -413,13 +428,18 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
                 Np, __import__('time').time() - t0), flush=True)
     else:
         # ---- lo：粗扫 0.1 + 局部细扫 0.01（实现见模块级 _lo_search）----
+        def _lo_prog(stage, d, t):
+            f = float(d) / max(float(t), 1.0)
+            frac = 0.03 + 0.60 * ((0.7 * f) if stage == 'lo_coarse' else (0.7 + 0.3 * f))
+            _rep(frac, 'lo 搜索')
         k_t, cmy, has_ok = _lo_search(kb, lab, c0, lo_k, hi_k, verbose=verbose, t0=t0,
-                                      de_tol=de_tol)
+                                      de_tol=de_tol, progress=_lo_prog)
 
     # ---- 顺序（v5.13s）：中性灰补 K 在前，木色保护在后 ----
     #   （木色保护会把 K 降下来，必须放在中性灰补 K 之后，否则被补 K 覆盖）
     # hi 中性灰补 K（掺入 lo 的 K）
     if is_hi:
+        _rep(0.80, 'hi 中性灰补 K')
         NEU_MIX, R_FULL, R_MAX = 1.00, 0.08, 0.22   # v5.13d：最大掺入 100%（原 80%）
         L_LO, L_HI, L_FADE = 20.0, 70.0, 8.0
         ss = lambda x: np.clip(x, 0, 1) ** 2 * (3 - 2 * np.clip(x, 0, 1))
@@ -452,6 +472,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
                 print('  中性灰补 K %d 点 K 均 %+.1fpp' % (
                     int(moved.sum()), (k_t[moved] - k_prev[moved]).mean() * 100), flush=True)
 
+    _rep(0.84, '木色保护')
     # 木色保护
     if wood_on:
         wb = L._wood_bump(lab[:, 0], lab[:, 1], lab[:, 2])
@@ -478,6 +499,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             if verbose:
                 print('  木色保护 %d 点' % int(hit.sum()), flush=True)
 
+    _rep(0.88, '平滑')
     # ---- 平滑 ----
     out = np.concatenate([cmy, k_t[:, None]], 1).reshape(nL2, nC, nH2, 4)
 
@@ -520,6 +542,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     #   把 (320%, P95) 线性映射到 (320%, 330%)；超出 P95 的部分按同斜率继续
     #   例：P95=340 时 (320,340)->(320,330)，380 映射到 320+(380-320)*10/20 = 350
     # v5.13x：平滑后重新计算 TAC（原代码的 tac2 是平滑前的，映射会作用在错的值上）
+    _rep(0.94, 'TAC 映射')
     tac2 = out.sum(3)
     _flat = tac2.ravel()
     _step = max(1, len(_flat) // 200000)
@@ -553,6 +576,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             float(de_fin.mean()), float(np.percentile(de_fin, 95)), float(de_fin.max()),
             __import__('time').time() - t_tac), flush=True)
 
+    _rep(0.98, '存盘')
     p = out_path or (LUT_CYL_HI if is_hi else LUT_CYL_LO)
     q = np.round(np.clip(out, 0.0, 1.0) * 65535.0).astype(np.uint16)
     np.savez_compressed(p, lut=q, Lg=Lg.astype(np.float32), Cg=Cg.astype(np.float32),
@@ -561,6 +585,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     if verbose:
         print('存盘 %s  %.1f MB  总用时 %.0fs' % (
             p, os.path.getsize(p) / 1048576, __import__('time').time() - t0), flush=True)
+    _rep(1.0, '完成')
     return out
 
 

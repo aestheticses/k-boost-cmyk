@@ -100,7 +100,8 @@ def _params_snapshot(cfg=None):
     }
 
 
-def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cfg=None):
+def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cfg=None,
+          progress=None):
     _stage('build start icc=%s out=%s' % (icc_path, out_dir))
     import icc_tools
     ok, msgs = icc_tools.validate(icc_path)
@@ -110,6 +111,13 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
         raise SystemExit('ICC 校验失败')
 
     _stage('icc validated')
+    def _cb(frac, stage):
+        if progress is not None:
+            try:
+                progress(max(0.0, min(1.0, float(frac))), stage)
+            except Exception:
+                pass
+    _cb(0.02, 'ICC 校验')
     info = icc_tools.describe(icc_path)
     out = os.path.abspath(out_dir)
     os.makedirs(out, exist_ok=True)
@@ -148,6 +156,7 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
     _stage('KBooster ready')
     src = kb.cmax_source or '?'
     print('[1/3] Cmax 表: %s   (%.1fs)' % (src, time.time() - t), flush=True)
+    _cb(0.05, 'Cmax 表')
     if not os.path.isfile(cmax_path):
         np.savez_compressed(cmax_path,
                             cmax=kb._cmax.astype(np.float32),
@@ -163,7 +172,8 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
         _stage('lo build start')
         lut_cyl.build_cyl('lo', kb=kb, out_path=lo_path, verbose=verbose,
                           tac_base=tac_base / 100.0, tac_top=tac / 100.0,
-                          k_max=kmax / 100.0, cfg=cfg)
+                          k_max=kmax / 100.0, cfg=cfg,
+                          progress=lambda f, s: _cb(0.05 + 0.55 * f, 'lo LUT · ' + s))
         _stage('lo build done')
         times['lo_s'] = round(time.time() - t, 1)
         print('      完成 %.1f 分钟 → %s' % (times['lo_s'] / 60.0, lo_path), flush=True)
@@ -177,7 +187,8 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
         _stage('hi build start')
         lut_cyl.build_cyl('hi', kb=kb, out_path=hi_path, lo_path=lo_path, verbose=verbose,
                           tac_base=tac_base / 100.0, tac_top=tac / 100.0,
-                          k_max=kmax / 100.0, cfg=cfg)
+                          k_max=kmax / 100.0, cfg=cfg,
+                          progress=lambda f, s: _cb(0.60 + 0.40 * f, 'hi LUT · ' + s))
         _stage('hi build done')
         times['hi_s'] = round(time.time() - t, 1)
         print('      完成 %.1f 分钟 → %s' % (times['hi_s'] / 60.0, hi_path), flush=True)
@@ -210,6 +221,7 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
     print('=' * 68, flush=True)
     print('全部完成，总耗时 %.1f 分钟。meta.json 已写。' % (total / 60.0), flush=True)
     _stage('build all done %.1fs' % total)
+    _cb(1.0, '完成')
     return meta
 
 
