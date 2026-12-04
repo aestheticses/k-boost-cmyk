@@ -13,7 +13,7 @@ PKG = os.path.join(REL_ROOT, 'k-boost-cmyk')
 VERSION = '1.3.0'
 
 TOP_FILES = [
-    'README.md', 'README.zh.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
+    'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
     '.gitignore', 'requirements.txt', 'config.py', 'core.py',
 ]
 SCRIPTS = [
@@ -23,10 +23,15 @@ SCRIPTS = [
 ]
 DIRS = ['cli', 'docs', 'tools', 'packaging', 'gui']
 
-if os.path.isdir(PKG):
+# ⚠️ release/k-boost-cmyk 同时也是 git 仓库（已推 GitHub）：有 .git 时**不能清空**，
+# 只按白名单覆盖文件，否则会把 .git 和提交历史一起删掉。
+KEEP_GIT = os.path.isdir(os.path.join(PKG, '.git'))
+if os.path.isdir(PKG) and not KEEP_GIT:
     shutil.rmtree(PKG)
 os.makedirs(PKG, exist_ok=True)
 os.makedirs(os.path.join(PKG, 'scripts'), exist_ok=True)
+if KEEP_GIT:
+    print('检测到 .git：保留仓库，按白名单覆盖文件（不清理多余文件）')
 
 
 def copy(src, dst):
