@@ -4,10 +4,9 @@
 两栏布局：左（输入 + 目标 ICC/LUT + 主要设置 ③）／右（输出 ④ + 说明 ⑤ + 高级设置 ⑥ 折叠）。
 本程序**不自带 LUT 与 ICC**：首次使用先选一个目标 CMYK profile 构建 LUT（约 12 分钟）。
 
-诚实标注：22 个可见参数里 8 个运行期生效；k_max/tac_max 在「构建 LUT」对话框的 TAC/K
-输入框生效；其余 10 个构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）在点「构建 LUT」时
-按主面板当前值传给构建器（v1.3.2 起已接线）；hi_r_lo / hi_r_hi 是旧 hi 算法参数，
-当前爬山算法不使用（界面标 ⚠）。
+参数分两类：8 个运行期参数改完立即生效；12 个构建期参数（TAC/K 上限在「构建 LUT」
+对话框里填，平滑核 / ΔE 容差 / 木色 / 极浅灰 10 个按主面板当前值传给构建器）改完需
+重建 LUT 才生效。旧的 hi_r_lo / hi_r_hi 已归入隐藏参数（当前 hi 算法不使用）。
 """
 import os
 import sys
@@ -55,7 +54,7 @@ except Exception:
     TkinterDnD = tk.Tk
     DND_FILES = None
 
-APP_VERSION = '1.3.2'
+APP_VERSION = '1.3.3'
 LUT_ROOT = _lut_root()
 
 cfg = config.BoostConfig()
@@ -125,20 +124,23 @@ class App:
         main.pack(fill='both', expand=True, padx=8, pady=4)
         main.grid_columnconfigure(0, weight=5)
         main.grid_columnconfigure(1, weight=3)
+        main.grid_columnconfigure(2, weight=0)   # ⑥ 高级设置栏（收起=竖条，展开=固定宽）
         main.grid_rowconfigure(0, weight=1)
 
         left = tk.Frame(main, bg=BG)
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
         right = tk.Frame(main, bg=BG)
         right.grid(row=0, column=1, sticky='nsew')
+        adv_col = tk.Frame(main, bg=BG)
+        adv_col.grid(row=0, column=2, sticky='ns', padx=(6, 0))
 
         self._sec_input(left)
         self._sec_target(left)
         self._sec_main(left)
         self._sec_output(right)
         self._sec_tips(right)
-        self._sec_adv(right)
         self._bottom()
+        self._sec_adv(adv_col)
 
         self._detect_lut()
         self._q = queue.Queue()
@@ -322,11 +324,14 @@ class App:
             return
         setattr(cfg, key, bool(var.get()))
 
-    def _ctrl(self, parent, key):
+    def _ctrl(self, parent, key, compact=False):
         meta = config.PARAM_META[key]
-        unwired = config.is_unwired(meta)
-        mark = ' ⚠' if unwired else ''
-        fg = WARN if unwired else TXT
+        mark = ''
+        fg = TXT
+        lbl_w = 11 if compact else 14          # 标签字符宽
+        slider_len = 120 if compact else 180   # 单滑块长度
+        sub_len = 50 if compact else 70        # 双滑块每条长度
+        ent_w = 5 if compact else 6            # 数值输入框宽
         row = tk.Frame(parent, bg=CARD)
         row.pack(fill='x', padx=8, pady=ROW_PY)
         w = meta.get('gui', {}).get('widget', 'slider')
@@ -343,15 +348,15 @@ class App:
             vals = list(labels.keys()) if labels else meta.get('enum', [])
             var = tk.StringVar(value=labels.get(getattr(cfg, key), str(getattr(cfg, key))))
             cb = ttk.Combobox(row, values=[labels[v] for v in vals], textvariable=var,
-                              width=22, state='readonly', font=F_S)
+                              width=14 if compact else 22, state='readonly', font=F_S)
             cb.pack(side='left')
-            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=14,
+            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=lbl_w,
                      anchor='w').pack(side='left', padx=(0, 6))
             self._param_widgets.append(cb)
             self._syncers.append(
                 lambda k=key, v=var, l=labels: v.set(l.get(getattr(cfg, k), str(getattr(cfg, k)))))
         elif w == 'slider2':
-            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=14,
+            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=lbl_w,
                      anchor='w').pack(side='left')
             subs = []
             rng = meta.get('range', [[0, 1], [0, 1]])
@@ -360,7 +365,7 @@ class App:
             for j in range(2):
                 sv = tk.DoubleVar(value=float(getattr(cfg, key)[j]))
                 sc = tk.Scale(row, from_=rng[j][0], to=rng[j][1], resolution=steps[j],
-                              orient='horizontal', variable=sv, length=70,
+                              orient='horizontal', variable=sv, length=sub_len,
                               showvalue=False, bg='#20a4c0', highlightthickness=0, bd=0,
                               troughcolor='#dcf0f7', sliderlength=11, width=SC_H,
                               activebackground='#14879e', fg=TXT)
@@ -389,15 +394,15 @@ class App:
             step = meta.get('gui', {}).get('step', 0.01)
             val = float(getattr(cfg, key))
             sv = tk.DoubleVar(value=val)
-            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=14,
+            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=lbl_w,
                      anchor='w').pack(side='left')
             sc = tk.Scale(row, from_=rng[0], to=rng[1], resolution=step,
-                          orient='horizontal', variable=sv, length=180,
+                          orient='horizontal', variable=sv, length=slider_len,
                           showvalue=False, bg='#20a4c0', highlightthickness=0, bd=0,
                           troughcolor='#dcf0f7', sliderlength=11, width=SC_H,
                           activebackground='#14879e', fg=TXT)
             sc.pack(side='left', padx=(0, 4))
-            ent = tk.Entry(row, font=F_N, width=6, justify='right', relief='solid', bd=1)
+            ent = tk.Entry(row, font=F_N, width=ent_w, justify='right', relief='solid', bd=1)
             ent.insert(0, _fmt(meta, val))
             ent.pack(side='left')
             self._param_widgets += [sc, ent]
@@ -475,30 +480,47 @@ class App:
     def _sec_main(self, parent):
         s = Section(parent, '③ 主要设置')
         s.pack(fill='both', expand=True, pady=(5, 0))
-        tk.Label(s.body, text='⚠ = 构建期参数，当前版本未接线：改它不会改变 LUT / 转换结果',
-                 font=F_S, bg=CARD, fg=WARN, anchor='w', wraplength=520,
+        tk.Label(s.body, text='构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）在「构建 LUT」时按面板值生效',
+                 font=F_S, bg=CARD, fg=MUTED, anchor='w', wraplength=520,
                  justify='left').pack(fill='x', padx=9, pady=(3, 1))
         for k in [k for k, m in config.PARAM_META.items() if m['group'] == 'main']:
             self._ctrl(s.body, k)
 
+    # ⑥ 高级设置：右侧独立一栏。收起时是一根竖条；展开时窗口向右扩展（宽度 + ADV_W）。
+    ADV_W = 360          # 展开时的栏宽
+    ADV_STRIP_W = 30     # 收起时的竖条宽
+
     def _sec_adv(self, parent):
-        box = Section(parent, '⑥ 高级设置')
-        box.pack(fill='x', pady=(5, 0))
-        body = box.body
-        body.pack_forget()
-        screen_h = self.root.winfo_screenheight()
-        normal_h = min(900, max(620, screen_h - 120))
-        adv_h = min(1100, max(normal_h, screen_h - 80))
+        root = self.root
+        base_w = 980
+
+        def expand_width():
+            return min(root.winfo_screenwidth() - 80, base_w + self.ADV_W)
+
+        # —— 收起态：一根竖条（竖排文字）——
+        strip = tk.Frame(parent, bg=CARD, width=self.ADV_STRIP_W)
+        strip.pack_propagate(False)
+        self._adv_strip = strip
+        tk.Button(strip, text='高\n级\n设\n置', font=F_S, relief='flat', bg=CARD, fg=ACC,
+                  cursor='hand2', width=2, padx=0, pady=0, command=lambda: toggle()
+                  ).pack(fill='both', expand=True)
+
+        # —— 展开态：整栏 ——
+        panel = tk.Frame(parent, bg=BG, width=self.ADV_W)
 
         def toggle():
-            if body.winfo_ismapped():
-                body.pack_forget()
-                btn.configure(text='展开 ▾')
-                self.root.geometry('980x%d' % normal_h)
+            if panel.winfo_ismapped():
+                panel.pack_forget()
+                strip.pack(fill='y', expand=True)
+                root.geometry('%dx%d' % (base_w, root.winfo_height()))
             else:
-                body.pack(fill='x')
-                btn.configure(text='收起 ▴')
-                self.root.geometry('980x%d' % adv_h)
+                strip.pack_forget()
+                panel.pack(fill='both', expand=True)
+                root.geometry('%dx%d' % (expand_width(), root.winfo_height()))
+
+        box = Section(panel, '⑥ 高级设置')
+        box.pack(fill='both', expand=True)
+        self._adv_panel = panel
 
         def reset():
             cfg.reset_to_default()
@@ -506,18 +528,20 @@ class App:
             messagebox.showinfo(
                 '已恢复',
                 '所有参数已恢复为默认值并刷新界面。\n\n'
-                '注意：标 ⚠ 的构建期参数当前未接线，恢复默认也不会改变已构建的 LUT；\n'
+                '注意：构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）恢复默认后需重新构建 LUT；\n'
                 'K 上限 / TAC 上限请在「构建 LUT」对话框里设置。')
+        tk.Button(box.head, text='收起 ▶', font=F_S, relief='flat', bg=BG, fg=ACC,
+                  cursor='hand2', command=lambda: toggle()).pack(side='right')
         tk.Button(box.head, text='恢复默认', font=F_S, relief='flat', bg=BG, fg=MUTED,
-                  cursor='hand2', command=reset).pack(side='right', padx=(0, 8))
-        btn = tk.Button(box.head, text='展开 ▾', font=F_S, relief='flat', bg=BG,
-                        fg=ACC, cursor='hand2', command=toggle)
-        btn.pack(side='right')
-        tk.Label(body, text='⚠ = 旧 hi 算法参数（当前算法不使用）；构建期参数在「构建 LUT」时按面板值生效',
-                 font=F_S, bg=CARD, fg=WARN, anchor='w', wraplength=520,
-                 justify='left').pack(fill='x', padx=9, pady=(3, 1))
-        for k in [k for k, m in config.PARAM_META.items() if m['group'] == 'advanced']:
-            self._ctrl(body, k)
+                  cursor='hand2', command=reset).pack(side='right', padx=(0, 6))
+        tk.Label(box.body, text='构建期参数在「构建 LUT」时按面板值生效',
+                 font=F_S, bg=CARD, fg=MUTED, anchor='w', wraplength=self.ADV_W - 30,
+                 justify='left').pack(fill='x', padx=8, pady=(3, 1))
+        keys = [k for k, m in config.PARAM_META.items() if m['group'] == 'advanced']
+        for k in keys:
+            self._ctrl(box.body, k, compact=True)
+
+        strip.pack(fill='y', expand=True)      # 默认收起
 
     # ---------------- ④ 输出 / ⑤ 说明 ----------------
     def _sec_output(self, parent):
@@ -556,7 +580,6 @@ class App:
             '· LUT 构建约 12 分钟（lo 8 分钟 + hi 4 分钟）。',
             '· TAC 上限 / K 上限在「构建…」对话框里设置（③/⑥ 里的 k_max/tac_max 不会传给构建器）。',
             '· 平滑核 / ΔE 容差 / 木色 / 极浅灰是构建期参数：改完点「构建 LUT」才生效（转换不受影响）。',
-            '· ⚠ = 旧 hi 算法参数（hi_r_lo / hi_r_hi），当前爬山算法不使用，改它无效果。',
             '· 运行期参数（提亮/噪点/抖动/台阶软化/V 判据/分流/平滑开关等）改完立即生效。',
             '· 开始转换后会锁定参数与目标控件，避免同一批文件用不同参数。',
             '· 「恢复默认」会同时刷新界面显示；参数旁的「?」可查看中英物理意义。',

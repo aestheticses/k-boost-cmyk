@@ -128,29 +128,32 @@ python gui/app.py
 ```
 
 ② 里选 ICC → 点「构建…」（或选已构建过的 ICC 会自动识别）→ ① 拖入图片 → ④ 设输出目录 → 开始转换。
-GUI 说明：标 **⚠** 的参数是构建期参数且当前未接线（见 §4）；「恢复默认」会刷新界面显示；
-开始转换后参数与目标控件会锁定；转换/LUT 构建进行中关窗会被拒绝（避免留下不完整文件）。
+GUI 说明：构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）在点「构建 LUT」时按主面板当前值生效，
+改完需重建 LUT；「恢复默认」会刷新界面显示；开始转换后参数与目标控件会锁定；转换/LUT 构建
+进行中关窗会被拒绝（避免留下不完整文件）。
 
-## 4. 哪些参数真的影响 LUT（当前版本）
+## 4. 哪些参数影响 LUT（构建期参数已接线）
 
-**只有 ICC 与 TAC/K 上限影响 LUT 内容**：TAC/K 在 `cli/build_lut.py --tac/--kmax` 或 GUI
-「构建 LUT」对话框里设置；其余构建参数目前是构建器里的固定常量。
+分两类：
 
-22 个可见参数的实际情况（`docs/switches.zh.md` 有逐项状态列）：
+- **运行期参数**（8 个）：改完立即生效，不需要重建 LUT。
+- **构建期参数**（10 个）：点「构建 LUT」时按主面板当前值传给构建器，**改完必须重建 LUT**
+  才生效。TAC/K 上限不在参数面板里，只在「构建 LUT」对话框或 CLI `--tac/--kmax` 中设置。
 
-- **运行期生效（8 个，改完立即生效、不需要重建 LUT）**：`rgb_lighten`、`noise_level`、
-  `bayer_dither`、`step_soften_enable`、`v_protect_threshold`、`v_transition_band`、
-  `split_threshold`、`color_c_thr`。
-- **构建期、只在「构建 LUT」对话框生效（2 个）**：`k_max`、`tac_max`——GUI ③/⑥ 或 CLI
-  `--k-max/--tac-max` 里的值**不会**传给构建器，真正生效的是对话框/`--tac/--kmax`。
-- **构建期、当前未接线（12 个）**：`wood_guard`、`wood_guard_strength`、`light_gray_guard`、
-  `light_gray_strength`、`lut_smooth`、`de_tol`、`hi_r_lo`、`hi_r_hi`、`smooth_lo_k`、
-  `smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy`。它们改不改都不影响 LUT 与转换结果
-  （GUI 标 ⚠，CLI `--help` 有「未接线」标注）。
+18 个可见参数（`docs/switches.zh.md` 有逐项状态列）：
 
-> 设计说明：这些参数保留在配置/界面里，是为了将来接线时接口稳定；当前版本请把它们当成
-> “说明性参数”，不要指望调它改善结果。`lut_hash` 记录的是完整参数集的指纹（含这 12 个），
-> 因此改动它们会改变 `lut_hash`，但**不会**改变 LUT 文件。
+- **运行期生效（8 个）**：`rgb_lighten`、`noise_level`、`bayer_dither`、`step_soften_enable`、
+  `v_protect_threshold`、`v_transition_band`、`split_threshold`、`color_c_thr`。
+- **构建期 · 已接线（10 个）**：`wood_guard`、`wood_guard_strength`、`light_gray_guard`、
+  `light_gray_strength`、`lut_smooth`、`de_tol`、`smooth_lo_k`、`smooth_lo_cmy`、
+  `smooth_hi_k`、`smooth_hi_cmy`——点「构建 LUT」时按主面板当前值传入构建器；
+  命令行用 `build_lut.py --config 参数.json`。默认值与原先硬编码常量逐位相同，
+  所以不调参时构建结果不受影响。
+
+> TAC/K 上限（`k_max` / `tac_max`）已从参数面板下架：它们只在「构建 LUT」对话框
+> （或 CLI `--tac/--kmax`）里设置。旧 `hi_r_lo` / `hi_r_hi`（v5.13 之前 hi 算法的
+> r=C*/Cmax 门控）也已归入隐藏参数——当前 hi 改用双向爬山 + 加权评分，不再有 r 门控；
+> 这些字段保留仅为兼容旧 `run_config` 正常加载。
 
 ## 5. 常见问题
 
@@ -167,7 +170,8 @@ A：LUT 是「用某个 ICC 算出的分色数据」，随仓库分发会等于�
 现场构建，既干净又贴合你的实际印刷条件。
 
 **Q：改了「木色保护 / LUT 平滑 / ΔE 容差」怎么没变化？**
-A：这些是构建期参数且当前未接线（§4）。要看到变化需要把参数接进构建器——属于后续版本的工作。
+A：这些是构建期参数：改完要点「构建 LUT」**重建 LUT** 才会生效（单张转换不受影响）。
+如果还没重建，旧 LUT 仍按旧参数分色。命令行构建时用 `build_lut.py --config 参数.json` 传入。
 
 **Q：构建出来的 ΔE 应该多少？**
 A：标准样本（Japan Color 条件、RGB 源）实测 ΔE 均值 0.2~4.3，p95 通常 < 1。若明显偏高，

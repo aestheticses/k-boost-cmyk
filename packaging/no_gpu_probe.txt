@@ -1,0 +1,8 @@
+# 发布版标记文件：存在即表示「这是纯 CPU 发布包」。
+#
+# PyInstaller 打包时（packaging/pyinstaller.spec）会把它放进 exe 的 _MEIPASS 根目录；
+# core._inject_external_torch() 检测到它就直接返回 None —— 即使本机装了匹配版本的
+# torch 也不会加载，保证发布版行为严格可预测（纯 CPU）。
+#
+# 自用 GPU 版用 packaging/pyinstaller_gpu.spec 构建，不包含本文件，
+# 因此允许运行时从本机 site-packages 借用 torch。

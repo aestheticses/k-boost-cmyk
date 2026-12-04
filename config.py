@@ -6,10 +6,10 @@
 2. 超出推荐范围**只警告不阻止**（策略 C）；违反硬约束（如 hi_r_hi<=hi_r_lo、枚举非法）才报错
 3. `reset_to_default()` 供「恢复默认值」按钮调用
 4. `lut_hash()` 只哈希影响 LUT 内容的参数，改运行时开关不触发重建
-5. **诚实标注（v1.3 修复2）**：PARAM_META 里 22 个可见参数并非全部生效——
-   运行期只有 8 个被 `core.py` 读取；另 2 个构建期参数（k_max/tac_max）只在
-   GUI「构建 LUT」对话框的 TAC/K 输入框里生效；其余 12 个构建期参数当前
-   **未接线**（GUI 标 ⚠，CLI --help 有说明，docs/switches.* 有状态列）。
+5. **参数状态（v1.3.3）**：PARAM_META 里 20 个可见参数 = 8 个运行期生效 + 12 个构建期
+   （2 个 TAC/K 上限只在 GUI「构建 LUT」对话框里生效；10 个平滑核/容差/木色/极浅灰
+   已接线，点「构建 LUT」时按主面板当前值传给构建器）。旧的 hi_r_lo/hi_r_hi 是
+   旧 hi 算法的 r 门控参数，当前爬山算法不使用，已归入 hidden（字段保留兼容旧 run_config）。
    状态由下面 `_mark_param_status()` 写入 meta 的 status/status_zh/status_en。
 """
 from __future__ import annotations
@@ -296,7 +296,7 @@ PARAM_META: dict[str, dict[str, Any]] = {
         ),
     },
     "k_max": {
-        "group": "advanced", "type": "float", "default": 0.93,
+        "group": "hidden", "type": "float", "default": 0.93,
         "range": [0.80, 0.96],
         "gui": {"widget": "slider", "step": 0.01, "fmt": "{:.0%}"},
         "zh": "K 硬上限", "en": "Hard K Ceiling",
@@ -319,7 +319,7 @@ PARAM_META: dict[str, dict[str, Any]] = {
         ),
     },
     "tac_max": {
-        "group": "advanced", "type": "float", "default": 3.30,
+        "group": "hidden", "type": "float", "default": 3.30,
         "range": [2.80, 3.50],
         "gui": {"widget": "slider", "step": 0.05, "fmt": "{:.0%}"},
         "zh": "总墨量上限", "en": "Total Ink Limit (TAC)",
@@ -360,7 +360,7 @@ PARAM_META: dict[str, dict[str, Any]] = {
         ),
     },
     "hi_r_lo": {
-        "group": "advanced", "type": "float", "default": 0.5,
+        "group": "hidden", "type": "float", "default": 0.5,
         "range": [0.20, 0.80],
         "gui": {"widget": "slider", "step": 0.05, "fmt": "{:.2f}"},
         "zh": "hi 满额 K 提升的饱和度上界", "en": "hi: full-ΔK below this r",
@@ -374,7 +374,7 @@ PARAM_META: dict[str, dict[str, Any]] = {
         ),
     },
     "hi_r_hi": {
-        "group": "advanced", "type": "float", "default": 0.9,
+        "group": "hidden", "type": "float", "default": 0.9,
         "range": [0.60, 1.50],
         "gui": {"widget": "slider", "step": 0.05, "fmt": "{:.2f}"},
         "zh": "hi 禁止 K 提升的饱和度下界", "en": "hi: no ΔK above this r",
@@ -564,12 +564,12 @@ PARAM_META: dict[str, dict[str, Any]] = {
 #   runtime             → 运行期参数，转换时由 core.py 读取，立即生效
 #   buildtime_dialog    → 构建期参数，只在 GUI「构建 LUT」对话框的 TAC/K 输入框生效
 #   buildtime_connected → 构建期参数，**已接线**：点「构建 LUT」时按主面板当前值传入构建器
-#   buildtime_unwired   → 旧 hi 算法参数，当前 hi 爬山算法不使用（保留字段兼容旧 run_config）
+# 注：hi_r_lo / hi_r_hi 是旧 hi 算法的 r 门控参数、当前算法不使用，已归入 hidden（字段保留
+#     以兼容旧 run_config），因此不再有「未接线」这个状态。
 # ============================================================================
 STATUS_RUNTIME = "runtime"
 STATUS_BUILDTIME_DIALOG = "buildtime_dialog"
 STATUS_BUILDTIME_CONNECTED = "buildtime_connected"
-STATUS_BUILDTIME_UNWIRED = "buildtime_unwired"
 
 # 10 个已接线的构建期参数：build_lut.build(cfg=...) → lut_cyl.build_cyl(cfg=...)
 #   wood_guard*/light_gray_guard* → 局部保护开关与强度
@@ -581,10 +581,7 @@ _BUILDTIME_CONNECTED_KEYS = (
     "lut_smooth",
     "de_tol", "smooth_lo_k", "smooth_lo_cmy", "smooth_hi_k", "smooth_hi_cmy",
 )
-# 2 个旧 hi 算法参数：旧版用 r=C*/Cmax 自适应控制 K 提升量；现 hi 改用
-# 「以 lo 的 K 为基准双向爬山 + 4 项加权评分」，不再有 r 门控 → 保留字段但无效果。
-_BUILDTIME_UNWIRED_KEYS = ("hi_r_lo", "hi_r_hi")
-# 2 个构建期参数：值只在构建对话框里生效（config 字段本身不传给构建器）
+# 2 个构建期参数：值只在构建对话框里生效（已归入 hidden：不占参数面板，构建对话框里另有独立输入框）
 _BUILDTIME_DIALOG_KEYS = ("k_max", "tac_max")
 
 _STATUS_TEXT = {
@@ -600,11 +597,6 @@ _STATUS_TEXT = {
         "build-time parameter · wired: passed to the builder when you click Build LUT "
         "(rebuild the LUT to apply)",
     ),
-    STATUS_BUILDTIME_UNWIRED: (
-        "旧 hi 算法参数 · 当前 hi 爬山算法不使用（保留字段以兼容旧 run_config，改它无效果）",
-        "legacy hi-algorithm parameter · unused by the current hill-climb hi path "
-        "(kept for old run_config compatibility; no effect)",
-    ),
 }
 
 
@@ -616,13 +608,6 @@ def _mark_param_status() -> None:
                 "status": STATUS_BUILDTIME_CONNECTED,
                 "status_zh": _STATUS_TEXT[STATUS_BUILDTIME_CONNECTED][0],
                 "status_en": _STATUS_TEXT[STATUS_BUILDTIME_CONNECTED][1],
-            })
-    for key in _BUILDTIME_UNWIRED_KEYS:
-        if key in PARAM_META:
-            PARAM_META[key].update({
-                "status": STATUS_BUILDTIME_UNWIRED,
-                "status_zh": _STATUS_TEXT[STATUS_BUILDTIME_UNWIRED][0],
-                "status_en": _STATUS_TEXT[STATUS_BUILDTIME_UNWIRED][1],
             })
     for key in _BUILDTIME_DIALOG_KEYS:
         if key in PARAM_META:
@@ -648,11 +633,6 @@ def is_effective(meta: dict[str, Any]) -> bool:
     return param_status(meta) == STATUS_RUNTIME
 
 
-def is_unwired(meta: dict[str, Any]) -> bool:
-    """该参数是否当前完全未接线（改它什么都不影响）。"""
-    return param_status(meta) == STATUS_BUILDTIME_UNWIRED
-
-
 def is_buildtime_connected(meta: dict[str, Any]) -> bool:
     """该参数是否构建期已接线（改完重建 LUT 才生效）。"""
     return param_status(meta) == STATUS_BUILDTIME_CONNECTED
@@ -673,7 +653,7 @@ def visible_param_keys() -> list[str]:
 def visible_param_counts() -> dict[str, int]:
     """可见参数按状态计数，供文档/README/GUI 统一引用。"""
     out = {STATUS_RUNTIME: 0, STATUS_BUILDTIME_DIALOG: 0,
-           STATUS_BUILDTIME_CONNECTED: 0, STATUS_BUILDTIME_UNWIRED: 0}
+           STATUS_BUILDTIME_CONNECTED: 0}
     for k in visible_param_keys():
         out[param_status(PARAM_META[k])] += 1
     out["total"] = len(visible_param_keys())
