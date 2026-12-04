@@ -878,5 +878,13 @@ def main():
     root.mainloop()
 
 
+def run_selftest():
+    """--selftest：无 GUI 自检流程（报告写到 %TEMP%/kboost_selftest_report.txt）。"""
+    import selftest
+    return selftest.run()
+
+
 if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        sys.exit(run_selftest())
     main()
