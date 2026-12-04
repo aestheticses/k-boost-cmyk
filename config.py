@@ -3,9 +3,14 @@
 
 设计要点：
 1. 参数集中在 PARAM_META：中英文名 / 物理意义 / 范围 / 滑块步长
-2. 超范围**只警告不阻止**（策略 C）：GUI 标红提示，用户仍可运行
+2. 超出推荐范围**只警告不阻止**（策略 C）；违反硬约束（如 hi_r_hi<=hi_r_lo、枚举非法）才报错
 3. `reset_to_default()` 供「恢复默认值」按钮调用
 4. `lut_hash()` 只哈希影响 LUT 内容的参数，改运行时开关不触发重建
+5. **诚实标注（v1.3 修复2）**：PARAM_META 里 22 个可见参数并非全部生效——
+   运行期只有 8 个被 `core.py` 读取；另 2 个构建期参数（k_max/tac_max）只在
+   GUI「构建 LUT」对话框的 TAC/K 输入框里生效；其余 12 个构建期参数当前
+   **未接线**（GUI 标 ⚠，CLI --help 有说明，docs/switches.* 有状态列）。
+   状态由下面 `_mark_param_status()` 写入 meta 的 status/status_zh/status_en。
 """
 from __future__ import annotations
 
@@ -64,14 +69,15 @@ PARAM_META: dict[str, dict[str, Any]] = {
         "zh": "输出抖动", "en": "Output Dither (Bayer 8×8)",
         "physics_zh": (
             "8bit 化时按 8×8 Bayer 矩阵加 ±0.5 码值抖动，把量化台阶摊到空间上，"
-            "换取更平滑的渐变。只影响输出码值，不改变分色精度。被 V 判据保护的"
-            "纯 K 像素不抖动。"
+            "换取更平滑的渐变。只影响输出码值，不改变分色精度。"
+            "当前实现对**所有像素**（含纯 K）都施加抖动，幅度 ±0.5 码值、视觉不可见。"
         ),
         "physics_en": (
             "At final 8-bit quantization, ±0.5 code-value dither via an 8×8 Bayer "
             "matrix spreads quantization steps spatially for smoother gradients. "
-            "Affects output code values only, not separation accuracy. Pure-K pixels "
-            "protected by the V-criterion are not dithered."
+            "Affects output code values only, not separation accuracy. The current "
+            "implementation dithers **all** pixels (including pure-K) by ±0.5 code "
+            "values, which is visually invisible."
         ),
     },
     "step_soften_enable": {
@@ -203,19 +209,23 @@ PARAM_META: dict[str, dict[str, Any]] = {
         "gui": {"widget": "check"},
         "zh": "LUT 平滑（防跳变）", "en": "LUT Lattice Smoothing",
         "physics_zh": (
-            "在 **LUT 的 (L,a,b) 三维格点**上做高斯平滑：\n"
+            "在 **LUT 格点**上做高斯平滑（v5.13 出厂 LUT 是柱坐标 (L, C_rel, h) 格点，"
+            "不是旧均匀网格的 (L,a,b)）：\n"
             "① 平滑 K 场 → ② 用平滑 K **重解 CMY** → ③ 再轻平滑 CMY。\n"
             "**为什么分两步**：相邻格点若分成差异大的组合，插值后在图上显出 K 阶梯；"
             "先让 K 连续再重解 CMY，既不丢精度又消除阶梯（一起平滑会让 ΔE 涨 70%）。\n"
-            "**注意**：平滑对象是 LUT 格点，不是图像像素——后者会把图糊掉。"
+            "**注意**：平滑对象是 LUT 格点，不是图像像素——后者会把图糊掉。\n"
+            "当前版本此开关未接线（构建器固定开启平滑，见状态列）。"
         ),
         "physics_en": (
-            "Gaussian smoothing on the **3D LUT lattice**:\n"
+            "Gaussian smoothing on the **LUT lattice** (the v5.13 shipped LUT is a cylindrical "
+            "(L, C_rel, h) lattice, not the old uniform (L,a,b) cube):\n"
             "① smooth K → ② re-solve CMY with smoothed K → ③ lightly smooth CMY.\n"
             "**Why two stages**: divergent neighbours cause K stair-steps after "
             "interpolation; making K continuous then re-solving removes them without "
             "losing accuracy (smoothing both together raises ΔE by 70%).\n"
-            "**Note**: the target is the LUT lattice, NOT image pixels (that blurs the image)."
+            "**Note**: the target is the LUT lattice, NOT image pixels (that blurs the image).\n"
+            "Not wired in this version (the builder always smooths; see Status column)."
         ),
     },
     "lut_grid": {
@@ -291,15 +301,19 @@ PARAM_META: dict[str, dict[str, Any]] = {
         "gui": {"widget": "slider", "step": 0.01, "fmt": "{:.0%}"},
         "zh": "K 硬上限", "en": "Hard K Ceiling",
         "physics_zh": (
-            "**LUT 构建参数**（改了就重建 LUT，见 lut_hash）。任何解都不超过此 K。\n"
-            "93% 以上网点接近实地，印刷易糊版。**默认值按目标 ICC 推荐**："
+            "**构建期参数**：真正构建 LUT 时，以「构建 LUT」对话框里填的 TAC/K 为准"
+            "（默认按目标 ICC 推荐，见 docs/icc-workflow.md）。本参数的数值**不会**传给"
+            "构建器——当前版本它只是记录值，改它不会改变已建或新建的 LUT。\n"
+            "93% 以上网点接近实地，印刷易糊版。**推荐值按目标 ICC 推荐**："
             "Japan/FOGRA 涂布纸 93%、SWOP/GRACoL 90%、非涂布纸 88%。\n"
             "低于 0.80 暗部印不够深，高于 0.96 网点并连。"
         ),
         "physics_en": (
-            "**LUT build parameter** (changing it requires rebuilding the LUT; see lut_hash). "
-            "No solution exceeds this K.\n"
-            "Above 93% the screen is nearly solid and plugs. **The default comes from the "
+            "**Build-time parameter**: the actual build uses the TAC/K values typed in the "
+            "Build-LUT dialog (defaults recommended from the target ICC, see docs/icc-workflow.md). "
+            "This field's value is **not** passed to the builder — in this version it is a "
+            "record-only value and changing it does not affect any LUT.\n"
+            "Above 93% the screen is nearly solid and plugs. **Recommended values come from the "
             "target ICC**: Japan/FOGRA coated 93%, SWOP/GRACoL 90%, uncoated 88%.\n"
             "Below 0.80 shadows print too light, above 0.96 dots merge."
         ),
@@ -310,15 +324,19 @@ PARAM_META: dict[str, dict[str, Any]] = {
         "gui": {"widget": "slider", "step": 0.05, "fmt": "{:.0%}"},
         "zh": "总墨量上限", "en": "Total Ink Limit (TAC)",
         "physics_zh": (
-            "**LUT 构建参数**（改了就重建 LUT）。C+M+Y+K 上限；超限时只按比例压 CMY、K 不动。\n"
-            "**默认值按目标 ICC 推荐**：Japan 330%、FOGRA/ISO 涂布 330%、"
+            "**构建期参数**：真正构建 LUT 时，以「构建 LUT」对话框里填的 TAC/K 为准"
+            "（默认按目标 ICC 推荐）。本参数的数值**不会**传给构建器，改它不会改变任何 LUT。\n"
+            "C+M+Y+K 上限；超限时只按比例压 CMY、K 不动。\n"
+            "**推荐值按目标 ICC**：Japan 330%、FOGRA/ISO 涂布 330%、"
             "**美国 SWOP/GRACoL 300%**、非涂布/新闻纸 300%。\n"
             "低于 2.8 色域明显收缩，高于 3.5 多数印刷机印不干。"
         ),
         "physics_en": (
-            "**LUT build parameter** (changing it requires rebuilding the LUT). Upper bound on "
-            "C+M+Y+K; when exceeded only CMY is scaled down proportionally.\n"
-            "**The default comes from the target ICC**: Japan 330%, FOGRA/ISO coated 330%, "
+            "**Build-time parameter**: the actual build uses the TAC/K values typed in the "
+            "Build-LUT dialog (defaults recommended from the target ICC). This field's value is "
+            "**not** passed to the builder and changing it does not affect any LUT.\n"
+            "Upper bound on C+M+Y+K; when exceeded only CMY is scaled down proportionally.\n"
+            "**Recommended values come from the target ICC**: Japan 330%, FOGRA/ISO coated 330%, "
             "**US SWOP/GRACoL 300%**, uncoated/newsprint 300%.\n"
             "Below 2.8 the gamut shrinks noticeably; above 3.5 most presses cannot dry it."
         ),
@@ -542,10 +560,151 @@ PARAM_META: dict[str, dict[str, Any]] = {
 
 
 # ============================================================================
+# 参数状态（v1.3 修复2：诚实标注）
+#   runtime          → 运行期参数，GUI/CLI 转换时由 core.py 读取，立即生效
+#   buildtime_dialog → 构建期参数，只在 GUI「构建 LUT」对话框的 TAC/K 输入框生效，
+#                      本 config 字段的值**不会**传给构建器
+#   buildtime_unwired→ 构建期参数，当前版本**未接线**：改它不改变 LUT，也不改变转换结果
+# ============================================================================
+STATUS_RUNTIME = "runtime"
+STATUS_BUILDTIME_DIALOG = "buildtime_dialog"
+STATUS_BUILDTIME_UNWIRED = "buildtime_unwired"
+
+# 12 个"构建期但当前未接线"的参数（C 报告：既不被 core 读，也不被 LUT 构建器读）
+_BUILDTIME_UNWIRED_KEYS = (
+    "wood_guard", "wood_guard_strength",
+    "light_gray_guard", "light_gray_strength",
+    "lut_smooth",
+    "de_tol", "hi_r_lo", "hi_r_hi",
+    "smooth_lo_k", "smooth_lo_cmy", "smooth_hi_k", "smooth_hi_cmy",
+)
+# 2 个构建期参数：值只在构建对话框里生效（config 字段本身不传给构建器）
+_BUILDTIME_DIALOG_KEYS = ("k_max", "tac_max")
+
+_STATUS_TEXT = {
+    STATUS_RUNTIME: ("运行期生效", "effective at run time"),
+    STATUS_BUILDTIME_DIALOG: (
+        "构建期参数 · 仅在构建 LUT 时生效（GUI「构建 LUT」对话框，或 build_lut.py --tac/--kmax）；"
+        "本参数的值不传给构建器",
+        "build-time only: applied when building the LUT (TAC/K fields in the Build-LUT dialog, "
+        "or build_lut.py --tac/--kmax); this field's value is not passed to the builder",
+    ),
+    STATUS_BUILDTIME_UNWIRED: (
+        "构建期参数 · 当前版本未接线：改它不会改变 LUT，也不会改变转换结果",
+        "build-time parameter · NOT wired in this build: changing it does not affect the LUT or the conversion",
+    ),
+}
+
+
+def _mark_param_status() -> None:
+    """把状态写进 PARAM_META（不新增可见参数，只加标注字段）。"""
+    for key in _BUILDTIME_UNWIRED_KEYS:
+        if key in PARAM_META:
+            PARAM_META[key].update({
+                "status": STATUS_BUILDTIME_UNWIRED,
+                "status_zh": _STATUS_TEXT[STATUS_BUILDTIME_UNWIRED][0],
+                "status_en": _STATUS_TEXT[STATUS_BUILDTIME_UNWIRED][1],
+            })
+    for key in _BUILDTIME_DIALOG_KEYS:
+        if key in PARAM_META:
+            PARAM_META[key].update({
+                "status": STATUS_BUILDTIME_DIALOG,
+                "status_zh": _STATUS_TEXT[STATUS_BUILDTIME_DIALOG][0],
+                "status_en": _STATUS_TEXT[STATUS_BUILDTIME_DIALOG][1],
+            })
+    for key, meta in PARAM_META.items():
+        meta.setdefault("status", STATUS_RUNTIME)
+
+
+_mark_param_status()
+
+
+def param_status(meta: dict[str, Any]) -> str:
+    """返回参数状态：runtime / buildtime_dialog / buildtime_unwired。"""
+    return meta.get("status", STATUS_RUNTIME)
+
+
+def is_effective(meta: dict[str, Any]) -> bool:
+    """该参数是否在**当前版本的转换**里生效（构建期参数不算）。"""
+    return param_status(meta) == STATUS_RUNTIME
+
+
+def is_unwired(meta: dict[str, Any]) -> bool:
+    """该参数是否当前完全未接线（改它什么都不影响）。"""
+    return param_status(meta) == STATUS_BUILDTIME_UNWIRED
+
+
+def param_status_text(meta: dict[str, Any], zh: bool = True) -> str:
+    """状态的中/英文一句话说明。"""
+    return (meta.get("status_zh") if zh else meta.get("status_en")) or (
+        "运行期生效" if zh else "effective at run time")
+
+
+def visible_param_keys() -> list[str]:
+    """22 个可见参数（main + advanced，不含 hidden），保持 PARAM_META 顺序。"""
+    return [k for k, m in PARAM_META.items()
+            if m.get("group") in ("main", "advanced")]
+
+
+def visible_param_counts() -> dict[str, int]:
+    """可见参数按状态计数，供文档/README/GUI 统一引用。"""
+    out = {STATUS_RUNTIME: 0, STATUS_BUILDTIME_DIALOG: 0, STATUS_BUILDTIME_UNWIRED: 0}
+    for k in visible_param_keys():
+        out[param_status(PARAM_META[k])] += 1
+    out["total"] = len(visible_param_keys())
+    return out
+
+
+# ============================================================================
 # 配置对象
 # ============================================================================
 def _defaults() -> dict[str, Any]:
     return {k: v["default"] for k, v in PARAM_META.items()}
+
+
+def _coerce_param(key: str, meta: dict[str, Any], value: Any) -> Any:
+    """把 JSON 里的值强制成 BoostConfig 字段类型；类型不对时抛 ValueError。
+
+    这么做是为了让「参数文件写错类型」变成一条清楚的中文错误，
+    而不是运行到 `float()`/比较运算时才 traceback（C 报告 C14）。
+    """
+    t = meta.get("type")
+    if t == "bool":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes", "on", "开"):
+                return True
+            if low in ("false", "0", "no", "off", "关"):
+                return False
+        raise ValueError("参数 %s 需要布尔值（true/false），得到 %r" % (key, value))
+    if t == "float":
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise ValueError("参数 %s 需要数字，得到 %r" % (key, value))
+    if t == "int":
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError("参数 %s 需要整数，得到 %r" % (key, value))
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ValueError("参数 %s 需要整数，得到 %r" % (key, value))
+    if t == "list":
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise ValueError("参数 %s 需要两个值 [半径, σ]，得到 %r" % (key, value))
+        try:
+            return [float(value[0]), float(value[1])]
+        except (TypeError, ValueError):
+            raise ValueError("参数 %s 的两个值都必须是数字，得到 %r" % (key, value))
+    if t == "str":
+        if not isinstance(value, str):
+            raise ValueError("参数 %s 需要字符串，得到 %r" % (key, value))
+        return value
+    return value
 
 
 @dataclass
@@ -588,8 +747,9 @@ class BoostConfig:
     def validate(self, strict: bool = False) -> list[str]:
         """返回问题列表。strict=False（默认，策略 C）时超出范围只警告不阻止。
 
-        每条消息前缀：'[错误]' 表示违反硬约束（如 hi_r_hi <= hi_r_lo），
-        '[警告]' 表示超出推荐范围但仍可运行。
+        每条消息前缀：'[错误]' 表示违反硬约束（如 hi_r_hi <= hi_r_lo、枚举非法、
+        类型不可转换），'[警告]' 表示超出推荐范围但仍可运行。
+        注意：本方法**不抛异常**——类型错误会以 [错误] 消息返回，供 GUI/CLI 统一处理。
         """
         msgs: list[str] = []
         for key, meta in PARAM_META.items():
@@ -598,21 +758,43 @@ class BoostConfig:
             v = getattr(self, key)
             t = meta.get("type")
             if t == "float":
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    msgs.append("[错误] %s=%r 不是数字" % (key, v))
+                    continue
                 rng = meta.get("range")
-                if rng and not (rng[0] <= float(v) <= rng[1]):
+                if rng and not (rng[0] <= fv <= rng[1]):
                     msgs.append("[警告] %s=%g 超出推荐范围 [%g, %g]（仍会按你填的值运行）"
-                                % (key, float(v), rng[0], rng[1]))
+                                % (key, fv, rng[0], rng[1]))
             elif t == "int":
+                try:
+                    iv = int(v)
+                except (TypeError, ValueError):
+                    msgs.append("[错误] %s=%r 不是整数" % (key, v))
+                    continue
                 en = meta.get("enum")
-                if en and int(v) not in en:
+                if en and iv not in en:
                     msgs.append("[错误] %s=%s 必须是 %s 之一" % (key, v, en))
+            elif t == "str":
+                en = meta.get("enum")
+                if en and v not in en:
+                    msgs.append("[错误] %s=%r 必须是 %s 之一" % (key, v, en))
             elif t == "list":
+                if not isinstance(v, (list, tuple)) or len(v) != 2:
+                    msgs.append("[错误] %s=%r 需要两个值 [半径, σ]" % (key, v))
+                    continue
                 rng = meta.get("range")   # [[rmin,rmax],[smin,smax]]
-                if rng and len(v) == 2:
+                if rng:
                     for i, (val, (lo, hi)) in enumerate(zip(v, rng)):
-                        if not (lo <= float(val) <= hi):
+                        try:
+                            fv = float(val)
+                        except (TypeError, ValueError):
+                            msgs.append("[错误] %s[%d]=%r 不是数字" % (key, i, val))
+                            continue
+                        if not (lo <= fv <= hi):
                             msgs.append("[警告] %s[%d]=%g 超出推荐范围 [%g, %g]"
-                                        % (key, i, float(val), lo, hi))
+                                        % (key, i, fv, lo, hi))
         if self.hi_r_hi <= self.hi_r_lo:
             msgs.append("[错误] hi_r_hi(%g) 必须大于 hi_r_lo(%g)" % (self.hi_r_hi, self.hi_r_lo))
         if self.neutral_l_hi <= self.neutral_l_lo:
@@ -620,9 +802,10 @@ class BoostConfig:
                         % (self.neutral_l_hi, self.neutral_l_lo))
         if self.neutral_k_mix <= 0:
             msgs.append("[警告] neutral_k_mix=%g，hi 灰轴的四色灰问题不会被修正" % self.neutral_k_mix)
-        if self.tac_max <= self.k_max * 1.5:
-            msgs.append("[警告] tac_max(%g) 相对 k_max(%g) 偏低，TAC 会频繁触发压缩"
-                        % (self.tac_max, self.k_max))
+        # 说明（v1.3 修复2）：原 `tac_max <= k_max*1.5` 恒为假——tac_max∈[2.8,3.5]，
+        # 而 k_max*1.5 ≤ 1.44，永远不可能成立，只会误导读者。TAC 与 K 的物理关系
+        # 由构建器保证（tac_top 必须 ≥ k_max），这里不做恒假校验；两者互相矛盾时
+        # 由 build_lut 侧另行处理。
         if strict:
             msgs = [m for m in msgs if m.startswith("[错误]")]
         return msgs
@@ -642,23 +825,63 @@ class BoostConfig:
                 setattr(self, k, list(d) if isinstance(d, list) else d)
         return self
 
+    def to_dict(self) -> dict[str, Any]:
+        """纯参数 dict（run_config.json 的 config 字段用它；可被 from_dict 原样读回）。"""
+        return asdict(self)
+
     def to_json(self, path: Optional[str] = None) -> str:
-        s = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        s = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
         if path:
             open(path, "w", encoding="utf-8").write(s)
         return s
 
     @classmethod
-    def from_json(cls, path_or_str: str) -> "BoostConfig":
-        if path_or_str.strip().startswith("{"):
-            d = json.loads(path_or_str)
+    def from_dict(cls, d: "dict[str, Any]", ignore_unknown: bool = False) -> "BoostConfig":
+        """从 dict 建配置：类型强制 + 未知键报错（拼错参数名不会被静默忽略）。"""
+        if not isinstance(d, dict):
+            raise ValueError("配置必须是 JSON 对象，得到 %s" % type(d).__name__)
+        cfg = cls()
+        known = set(asdict(cfg).keys())
+        unknown = sorted(k for k in d if k not in known)
+        if unknown and not ignore_unknown:
+            raise ValueError("未知参数：%s（参数名见 config.PARAM_META）" % ", ".join(unknown))
+        for k, v in d.items():
+            if k in known:
+                setattr(cfg, k, _coerce_param(k, PARAM_META.get(k, {}), v))
+        return cfg
+
+    @classmethod
+    def from_json(cls, path_or_str: str, ignore_unknown: bool = False) -> "BoostConfig":
+        """读参数 JSON，兼容三种输入：
+
+        1. 纯参数 JSON：{"split_threshold": 0.5, ...}
+        2. run_config.json（v1.3 修复2 起）：顶层含 "config" 对象
+        3. 旧 run_config.json："config" 是 JSON 字符串（双层编码，自动解一层）
+
+        未知键默认报错（防止参数文件拼错被静默忽略）；旧的顶层字段（target/files 等）
+        在 "config" 存在时不会被当成参数。
+        """
+        s = path_or_str.strip()
+        if s.startswith("{"):
+            raw = json.loads(s)
         else:
-            d = json.load(open(path_or_str, encoding="utf-8"))
-        known = set(asdict(cls()).keys())
-        return cls(**{k: v for k, v in d.items() if k in known})
+            # utf-8-sig：兼容 Windows 编辑器/旧脚本保存的带 BOM 的 JSON
+            with open(path_or_str, encoding="utf-8-sig") as fh:
+                raw = json.load(fh)
+        if isinstance(raw, dict) and "config" in raw:
+            inner = raw["config"]
+            if isinstance(inner, str):
+                inner = json.loads(inner)          # 兼容旧版双层编码
+            if isinstance(inner, dict):
+                raw = inner
+        return cls.from_dict(raw, ignore_unknown=ignore_unknown)
 
     def lut_hash(self) -> str:
-        """参数指纹：只哈希影响 LUT 内容的参数。改噪点/抖动不需要重建 LUT。"""
+        """参数指纹：只哈希影响 LUT 内容的参数。改噪点/抖动不需要重建 LUT。
+
+        payload 先做数值归一（list 里的 2 与 2.0 视为同一个数），这样
+        `to_dict() → from_json() → lut_hash()` 往返后指纹不变（v1.3 修复2）。
+        """
         AFFECTING = (
             "wood_guard", "wood_guard_strength",
             "light_gray_guard", "light_gray_strength",
@@ -668,7 +891,14 @@ class BoostConfig:
             "neutral_k_mix", "neutral_r_max", "neutral_l_lo", "neutral_l_hi",
             "neutral_l_fade",
         )
-        payload = {k: getattr(self, k) for k in AFFECTING if hasattr(self, k)}
+        payload = {}
+        for k in AFFECTING:
+            if not hasattr(self, k):
+                continue
+            v = getattr(self, k)
+            if isinstance(v, (list, tuple)):
+                v = [float(x) for x in v]
+            payload[k] = v
         return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -710,7 +940,7 @@ if __name__ == "__main__":
     print("  errors:", len(bad.errors()), " warnings:", len(bad.warnings()))
     print()
     print("硬错误示例：")
-    bad2 = BoostConfig(hi_r_lo=0.9, hi_r_hi=0.5)
+    bad2 = BoostConfig(hi_r_lo=0.9, hi_r_hi=0.5, oog_fallback="nope")
     for m in bad2.errors():
         print("  " + m)
     print()
@@ -721,3 +951,29 @@ if __name__ == "__main__":
     for g in ("main", "advanced", "hidden"):
         ks = [k for k, v in PARAM_META.items() if v["group"] == g]
         print("  %-9s (%d): %s" % (g, len(ks), ", ".join(ks)))
+    print()
+    print("可见参数状态计数:", visible_param_counts())
+    print()
+    print("JSON 往返 / 未知键 / 类型强制 自检:")
+    d = cfg.to_dict()
+    back = BoostConfig.from_dict(json.loads(json.dumps(d)))
+    print("  to_dict→from_dict 指纹一致:", back.lut_hash() == cfg.lut_hash())
+    legacy = json.dumps({"config": cfg.to_json(), "target": {}, "files": []})
+    back2 = BoostConfig.from_json(legacy)
+    print("  旧双层编码 run_config 可读:", back2.lut_hash() == cfg.lut_hash())
+    newfmt = json.dumps({"config": d, "lut_hash": cfg.lut_hash(), "target": {}})
+    back3 = BoostConfig.from_json(newfmt)
+    print("  新 run_config 可读:", back3.lut_hash() == cfg.lut_hash())
+    try:
+        BoostConfig.from_json(json.dumps({"split_threshod": 0.5}))
+        print("  未知键报错: FAIL（未抛异常）")
+    except ValueError as e:
+        print("  未知键报错: OK ->", str(e)[:40])
+    try:
+        BoostConfig.from_dict({"k_max": "abc"})
+        print("  类型强制报错: FAIL（未抛异常）")
+    except ValueError as e:
+        print("  类型强制报错: OK ->", str(e)[:40])
+    bc = BoostConfig()
+    bc.k_max = "abc"
+    print("  手工错误类型 errors:", bc.errors())

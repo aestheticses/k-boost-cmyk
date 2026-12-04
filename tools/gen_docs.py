@@ -49,32 +49,46 @@ def gen(lang):
     zh = (lang == 'zh')
     out = []
     out.append('# 参数说明（%s）\n' % ('中文' if zh else 'English'))
-    total = sum(1 for m in config.PARAM_META.values() if m.get('group') in ('main', 'advanced'))
-    n_main = sum(1 for m in config.PARAM_META.values() if m.get('group') == 'main')
-    n_adv = sum(1 for m in config.PARAM_META.values() if m.get('group') == 'advanced')
+    counts = config.visible_param_counts()
     if zh:
-        out.append('共 **%d** 个可调参数：主要设置 **%d** 项、高级设置 **%d** 项。\n' % (total, n_main, n_adv))
-        out.append('> 参数用 `?` 按钮可看到完整物理意义；改「影响 LUT」的参数后需要重建 LUT。\n')
+        out.append('共 **%d** 个可见参数：**运行期生效 %d 个**、'
+                   '**构建期（在「构建 LUT」对话框生效）%d 个**、'
+                   '**构建期但当前未接线 %d 个**。\n' % (
+                       counts['total'], counts[config.STATUS_RUNTIME],
+                       counts[config.STATUS_BUILDTIME_DIALOG],
+                       counts[config.STATUS_BUILDTIME_UNWIRED]))
+        out.append('> ⚠ 标注「构建期·未接线」的参数在当前版本**不会改变 LUT，也不会改变转换结果**'
+                   '（GUI 里带 ⚠，CLI `--help` 有说明）。构建期参数要重建 LUT 才生效'
+                   '（标 ⚠ 的未接线项即使重建也不生效）；运行期参数改完立即生效。\n')
     else:
-        out.append('**%d** adjustable parameters: **%d** main, **%d** advanced.\n' % (total, n_main, n_adv))
-        out.append('> Click the `?` button for the full rationale; parameters that affect the LUT '
-                   'require rebuilding it.\n')
+        out.append('**%d** visible parameters: **%d effective at run time**, '
+                   '**%d build-time via the Build-LUT dialog**, '
+                   '**%d build-time but NOT wired**.\n' % (
+                       counts['total'], counts[config.STATUS_RUNTIME],
+                       counts[config.STATUS_BUILDTIME_DIALOG],
+                       counts[config.STATUS_BUILDTIME_UNWIRED]))
+        out.append('> ⚠ Parameters marked "build-time · not wired" do **not** change the LUT '
+                   'or the conversion in this version (GUI shows ⚠, CLI `--help` says so). '
+                   'Build-time parameters require rebuilding the LUT (unwired ones still have no '
+                   'effect); runtime parameters apply immediately.\n')
 
     for group, title in (('main', '主要设置' if zh else 'Main settings'),
                          ('advanced', '高级设置' if zh else 'Advanced settings')):
         out.append('\n## %s\n' % title)
-        out.append('| %s | key | %s | %s | %s |' % (
+        out.append('| %s | key | %s | %s | %s | %s |' % (
             '参数' if zh else 'Parameter', '默认' if zh else 'Default',
-            '范围' if zh else 'Range', '说明' if zh else 'Notes'))
-        out.append('|---|---|---|---|---|')
+            '范围' if zh else 'Range', '状态' if zh else 'Status',
+            '说明' if zh else 'Notes'))
+        out.append('|---|---|---|---|---|---|')
         for key, m in config.PARAM_META.items():
             if m.get('group') != group:
                 continue
             name = m.get('zh') if zh else m.get('en')
             phys = (m.get('physics_zh') if zh else m.get('physics_en')) or ''
             phys = phys.replace('\n', '<br>').replace('|', '\\|')
-            out.append('| **%s** | `%s` | %s | %s | %s |' % (
-                name, key, fmt_default(m), fmt_range(m), phys))
+            status = config.param_status_text(m, zh=zh)
+            out.append('| **%s** | `%s` | %s | %s | %s | %s |' % (
+                name, key, fmt_default(m), fmt_range(m), status, phys))
     out.append('')
     return '\n'.join(out)
 

@@ -8,7 +8,11 @@
 图片 --(run.py / GUI，用 LUT 分色)──▶ CMYK JPG / 透明 PSD
 ```
 
-LUT 只需构建一次，之后一直复用；换 ICC 或改「影响 LUT 的参数」才需要重建。
+LUT 只需构建一次，之后一直复用；换 ICC、改 TAC/K 上限才需要重建。
+
+> **平台：仅 Windows x64。** `scripts/liblcms2-2.dll` 是 Windows 二进制，源码里
+> `lcms16.py` 只查找 Windows DLL，sRGB 工作空间也回退到 Windows 系统色彩目录，
+> 因此 macOS / Linux 目前**不能**直接运行（exe 与源码都仅 Windows）。
 
 ## 1. 准备目标 ICC
 
@@ -74,7 +78,7 @@ python cli/build_lut.py --icc "...\USWebCoatedSWOP.icc" --out luts/swop --tac 29
 | `cmax.npz` | 该 ICC 的色域边界表 Cmax(L,h)（点云法生成或复用出厂表） |
 | `lut_cyl_lo.npz` | 低饱和路径 LUT（强增黑，约 6 MB） |
 | `lut_cyl_hi.npz` | 高饱和路径 LUT（彩度优先，约 6 MB） |
-| `meta.json` | ICC 指纹、全部构建参数、文件 md5、耗时、TAC/K——运行时用它校验与展示 |
+| `meta.json` | ICC 指纹、构建参数快照、文件 md5、耗时、TAC/K——运行时用它校验与展示 |
 
 ## 3. 转换
 
@@ -84,7 +88,38 @@ python cli/build_lut.py --icc "...\USWebCoatedSWOP.icc" --out luts/swop --tac 29
 python cli/run.py --out 输出目录 --lut-dir luts/japan2001 --prefix CMYK_ --prefix-hi HI_ 图片文件夹
 ```
 
-给 `--icc` 而不给 `--lut-dir` 时，程序会在 `luts/*/meta.json` 里按 ICC 的 md5 自动找已经构建好的 LUT。
+- 给 `--icc` 而不给 `--lut-dir` 时，程序会在 `luts/*/meta.json` 里按 ICC 的 md5 自动找已构建好的 LUT。
+- 只给 `--lut-dir` 时，会从该 LUT 的 `meta.json` 里找回目标 ICC；**--icc 与 --lut-dir 同时给**
+  时会校验两者 md5 是否一致，不一致直接报错（防止跨 ICC 误用 LUT）。
+- `--dry-run`：只打印生效参数与目标——**不转换、不创建输出目录、不写任何文件**。
+- `--config`：从 JSON 读参数，命令行优先；**也可以直接传 `run_config.json`**（见下）。
+
+**run_config.json（可复现）**：每次真实转换会在输出目录写 `run_config.json`：
+
+```json
+{
+  "schema": "k-boost-cmyk/run_config@2",
+  "config": { "split_threshold": 0.475, "...": "全部 29 个参数（对象）" },
+  "lut_hash": "参数指纹",
+  "target": { "icc": "...", "md5": "...", "lut_dir": "...", "ink_limits": { "tac_pct": 330, "k_max_pct": 93 } },
+  "files": ["a.jpg", "b.png"],
+  "prefix": "CMYK_", "prefix_hi": "HI_"
+}
+```
+
+复现某一批的参数：`python cli/run.py --out 新目录 --lut-dir <同一LUT> --config 上次输出目录/run_config.json 图片...`。
+`config` 是**对象**（不是字符串），`lut_hash` 与本次生效参数一一对应；旧版双层编码的
+run_config.json 也能读（自动解开一层）。
+
+**退出码**：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 全部成功 |
+| 1 | 有文件失败（部分成功） |
+| 2 | 参数错误（JSON 类型/未知参数名/校验不通过） |
+| 3 | 目标 ICC / LUT 错误（缺失、缺文件、md5 不匹配） |
+| 4 | 没有可处理的文件 |
 
 **图形界面**：
 
@@ -93,19 +128,29 @@ python gui/app.py
 ```
 
 ② 里选 ICC → 点「构建…」（或选已构建过的 ICC 会自动识别）→ ① 拖入图片 → ④ 设输出目录 → 开始转换。
+GUI 说明：标 **⚠** 的参数是构建期参数且当前未接线（见 §4）；「恢复默认」会刷新界面显示；
+开始转换后参数与目标控件会锁定；转换/LUT 构建进行中关窗会被拒绝（避免留下不完整文件）。
 
-## 4. 什么时候需要重建 LUT
+## 4. 哪些参数真的影响 LUT（当前版本）
 
-`run_config.json` / `meta.json` 里记录了「参数指纹（lut_hash）」。以下参数**影响 LUT 内容**，
-改任意一个都要重建：
+**只有 ICC 与 TAC/K 上限影响 LUT 内容**：TAC/K 在 `cli/build_lut.py --tac/--kmax` 或 GUI
+「构建 LUT」对话框里设置；其余构建参数目前是构建器里的固定常量。
 
-- 平滑：`lut_smooth`、`smooth_lo_k`、`smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy`
-- 油墨：`k_max`、`tac_max`、`de_tol`、`hi_r_lo`、`hi_r_hi`、`oog_fallback`
-- 保护：`wood_guard`、`wood_guard_strength`、`light_gray_guard`、`light_gray_strength`
-- 网格：`lut_grid`（v5.13 起固定柱坐标，一般不动）
+22 个可见参数的实际情况（`docs/switches.zh.md` 有逐项状态列）：
 
-**不影响 LUT**（改了立即生效，不用重建）：`rgb_lighten`、`noise_level`、`bayer_dither`、
-`step_soften_enable`、`v_protect_threshold`、`v_transition_band`、`split_threshold`、`color_c_thr`。
+- **运行期生效（8 个，改完立即生效、不需要重建 LUT）**：`rgb_lighten`、`noise_level`、
+  `bayer_dither`、`step_soften_enable`、`v_protect_threshold`、`v_transition_band`、
+  `split_threshold`、`color_c_thr`。
+- **构建期、只在「构建 LUT」对话框生效（2 个）**：`k_max`、`tac_max`——GUI ③/⑥ 或 CLI
+  `--k-max/--tac-max` 里的值**不会**传给构建器，真正生效的是对话框/`--tac/--kmax`。
+- **构建期、当前未接线（12 个）**：`wood_guard`、`wood_guard_strength`、`light_gray_guard`、
+  `light_gray_strength`、`lut_smooth`、`de_tol`、`hi_r_lo`、`hi_r_hi`、`smooth_lo_k`、
+  `smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy`。它们改不改都不影响 LUT 与转换结果
+  （GUI 标 ⚠，CLI `--help` 有「未接线」标注）。
+
+> 设计说明：这些参数保留在配置/界面里，是为了将来接线时接口稳定；当前版本请把它们当成
+> “说明性参数”，不要指望调它改善结果。`lut_hash` 记录的是完整参数集的指纹（含这 12 个），
+> 因此改动它们会改变 `lut_hash`，但**不会**改变 LUT 文件。
 
 ## 5. 常见问题
 
@@ -120,6 +165,9 @@ A：不行。hi 路径要知道 lo 的 K（K 掺 K0、中性灰补 K 都读 lo�
 **Q：为什么 LUT 不能直接下载？**
 A：LUT 是「用某个 ICC 算出的分色数据」，随仓库分发会等于变相分发那个 ICC。用你自己的 ICC
 现场构建，既干净又贴合你的实际印刷条件。
+
+**Q：改了「木色保护 / LUT 平滑 / ΔE 容差」怎么没变化？**
+A：这些是构建期参数且当前未接线（§4）。要看到变化需要把参数接进构建器——属于后续版本的工作。
 
 **Q：构建出来的 ΔE 应该多少？**
 A：标准样本（Japan Color 条件、RGB 源）实测 ΔE 均值 0.2~4.3，p95 通常 < 1。若明显偏高，

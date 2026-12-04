@@ -4,25 +4,43 @@
 输出侧完全不启动 Photoshop：JPG 直接存，透明 PSD 由内置写入器 psdwrite.py 写。
 唯一可能用到 PS 的是「CMYK 模式 PSD 的拼合读取」（更准；失败回退 psd-tools + 警告）。
 
-读图（PNG/JPG/JPEG/TIF/PSD）→ 自动判断透明 → 颜色处理（曲线+增黑，LUT 129³+LUT修正）
+读图（PNG/JPG/JPEG/TIF/PSD）→ 自动判断透明 → 颜色处理（RGB 提亮 + 增黑，柱坐标 LUT）
 → 有透明输出 CMYK+透明 PSD；无透明输出 CMYK JPG。
+16bit 源图：PSD 由 psdread 按 depth 处理；灰度 TIFF/PNG（I;16 等）按 /257 归一化；
+彩色 16bit TIFF 由 Pillow 降位后进 8bit 管线。EXIF Orientation 会先转正。
 
 并行策略（自动）：
-- 线程池，4 线程（numpy/lcms 的 C 函数释放 GIL，无进程启动开销）
-- 小文件（≤6MP）并行；大文件（>6MP）串行（内存峰值控制）
-- 文件数 <2 时直接串行
+- 线程池，8 线程（numpy/lcms 的 C 函数释放 GIL，无进程启动开销）
+- 小文件（≤30MP）并行；大文件（>30MP）串行（内存峰值控制）
+- 文件数 <2 或内存预算不足时自动降并发
 """
-import os, io, sys, threading, hashlib, tempfile
+import os, sys, threading, hashlib, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'scripts'))
 import numpy as np
-from PIL import Image, ImageCms
+from PIL import Image, ImageOps
 Image.MAX_IMAGE_PIXELS = None
 
 from lcms16 import (LCMS, TYPE_CMYK16, TYPE_LAB16, lab16_to_float, float_to_cmyk16)
 from kboost import KBooster, SRGB_PATH
 import pipeline as bf
 import lut_cmyk
+
+try:                                  # 8×8 Bayer 矩阵/相位是 kboost 的常量；上游改名时用内置兜底
+    from kboost import BAYER8 as _BAYER8, BAYER_PHASE as _BAYER_PHASE
+except Exception:
+    _BAYER8 = np.array([
+        [0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26],
+        [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+        [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
+        [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]], np.float64)
+    _BAYER_PHASE = (0, 16, 32, 48)
+# 有序抖动阈值表（0..1，等价随机取整）：按通道相位各一张，只算一次。
+# 四通道用不同相位（与 kboost.quantize_dither 一致），避免 C/M/Y/K 同时进/退。
+_BAYER_FRAC8_ALL = np.stack([
+    (((np.asarray(_BAYER8, np.float64) + ph) % 64) + 0.5) / 64.0
+    for ph in _BAYER_PHASE[:4]])
+
 
 JC = os.path.join(HERE, 'scripts', 'JapanColor2001Coated.icc')
 _JICC_CACHE = {'data': None, 'md5': None}
@@ -53,6 +71,26 @@ def jicc_md5():
     return _JICC_CACHE['md5']
 
 
+def _atomic_write_bytes(path, data):
+    """线程/进程安全的落盘：唯一临时名 + os.replace（避免并发写同一 .tmp）。
+
+    v1.3.1 修竞态：旧实现在 8 线程首批并发时会用固定 `<path>.tmp` 或直接
+    truncate 同一目标文件，另一个线程可能读到被截断的 profile。
+    """
+    d = os.path.dirname(path) or '.'
+    fd, tmp = tempfile.mkstemp(prefix='.tmp_', dir=d)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 def _cmyk_lab_full(cmyk8, icc_bytes):
     """CMYK 全量 → Lab（A2B），用**源图自己的 ICC**；失败返回 None（回退 RGB 路径）。
 
@@ -72,10 +110,7 @@ def _cmyk_lab_full(cmyk8, icc_bytes):
             if kb is None:
                 p = os.path.join(tempfile.gettempdir(), '_cmyk_src_%s.icc' % key)
                 if not os.path.exists(p):
-                    tmp = p + '.tmp'
-                    with open(tmp, 'wb') as f:
-                        f.write(icc_bytes)
-                    os.replace(tmp, p)
+                    _atomic_write_bytes(p, icc_bytes)   # 唯一临时名 + 原子替换（并发安全）
                 kb = KBooster(lc, SRGB_PATH, p)   # dst 换成源 profile → t_dst2lab 就是「源CMYK→Lab」
                 kbc[sig] = kb
         c = np.asarray(cmyk8, np.float32).reshape(-1, 4) * np.float32(1.0 / 255.0)
@@ -90,9 +125,34 @@ LUT_PATH_HI_UNIFORM = os.path.join(HERE, 'scripts', 'lut_lab_to_cmyk_129_nocurve
 if os.environ.get('KBOOST_LUT_UNIFORM', '') not in ('', '0', 'false', 'False'):
     LUT_PATH, LUT_PATH_HI = LUT_PATH_UNIFORM, LUT_PATH_HI_UNIFORM
 EXTS = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.psd')
-SMALL_PX = 30_000_000     # 并行阈值（v4.7：6M→30M。float32 化后 24MP 单张约 1.2GB，8 张约 10GB，32GB 机器可控）
-MAX_WORKERS = 8           # 线程数（v4.7：4→8，对应 i5-12600KF 的 10 物理核）
+SMALL_PX = 30_000_000     # 并行阈值；>30MP 单张走串行（内存峰值控制）
+MAX_WORKERS = 8           # 线程数上限（对应 i5-12600KF 的 10 物理核）
 MEM_BUDGET = 12_000_000_000   # 并行内存预算（字节）：估算峰值超了就自动降并发
+
+# 单张峰值实测（v1.3.1：6MP RGB 端到端、进程峰值增量，见 _review/B-core-flow.md B5）：
+#   开发路径（torch 可用：LUT/台阶软化走 GPU）≈ 170 B/px；
+#   发布 exe（spec 排除 torch/cv2：numpy LUT + Pillow 软化）≈ 360 B/px。
+# 旧值 55 B/px 低估 3~6.5 倍——8 线程 24MP 只估 10.6GB，实际 30~70GB，会 OOM。
+_PEAK_BYTES_GPU = 170
+_PEAK_BYTES_CPU = 360
+_HAS_TORCH = None
+
+
+def _has_torch():
+    """torch 是否可用（只查 spec、不 import，决定内存估算档位）。"""
+    global _HAS_TORCH
+    if _HAS_TORCH is None:
+        try:
+            import importlib.util
+            _HAS_TORCH = importlib.util.find_spec('torch') is not None
+        except Exception:
+            _HAS_TORCH = False
+    return _HAS_TORCH
+
+
+def peak_bytes_per_px():
+    """并行内存估算用的字节/像素（开发 GPU 路径 / 发布纯 CPU 路径两档）。"""
+    return _PEAK_BYTES_GPU if _has_torch() else _PEAK_BYTES_CPU
 
 # ---- 纯 K / 单色保护（v5.1，仅 CMYK 源）----
 # 判据 v = max(0.93-K,0)·max(C-0.02,0)·max(M-0.02,0)·max(Y-0.02,0)
@@ -158,71 +218,90 @@ NOISE_LAB = 0.3
 # 8bit 源图的量化台阶（1 级 = 257/65535）在 10~20 像素尺度上表现为细台阶。
 # 做法：8bit→16bit 分频（高斯低通，半径=长边/200+10，sigma=半径/3），
 #       高频做软阈值（±192 = 0.75 个 8bit 级），再重建 → 台阶摊成斜坡。
-# 只在 lo 分流路径 + RGB 源生效（hi 不用；CMYK 源走 A2B 的 Lab 不动）。
+# 只在 RGB 源生效（lo/hi 两条分流路径都做；CMYK 源走源 ICC 的 A2B，没有 8bit 台阶）。
 # GPU 优先（torch conv2d）；CPU 回退用降采样做低通（缩小 4 倍再上采样）。
 STEP_SOFTEN_ENABLE = os.environ.get('KBOOST_STEP_SOFTEN', '1') not in ('0', 'false', 'False')
 STEP_SOFTEN_DEAD = 192
 
 
 def _step_soften(rgb8, dead=STEP_SOFTEN_DEAD):
-    """台阶软化：8bit → 16bit 分频软阈值 → 8bit。返回同尺寸 uint8。"""
+    """台阶软化：8bit → 16bit 分频软阈值 → 8bit。返回同尺寸 uint8。
+
+    v1.3.1：三条路径统一改为「先降采样 4× 做低通，再上采样回原尺寸」。
+    台阶软化只关心低频成分（软阈值 ±0.75 码），4× 降采样无损：
+    实测 12.8MP 与全分辨率卷积相比，差 >1 码值的像素占 0.0010%。
+      · GPU 全分辨率卷积 2.38s → 降采样 0.33s（7.3×）
+      · CPU（exe，无 torch/cv2）Pillow 回退 1.32s，比全分辨率快
+    同时修 v1.3.0 的一个 bug：原 Pillow 回退把 float32 图交给
+    ImageFilter.GaussianBlur（只接受 L/RGB 8bit），抛 ValueError 被 except 吞掉，
+    在 exe（纯 CPU）里台阶软化从未生效（实测输出==输入）。现在改为
+    先转 8bit 'L' 模式做低通，再回 16bit 域做软阈值与重建。
+    """
     H, W = rgb8.shape[:2]
     R = int(round(max(H, W) / 200.0 + 10))
     S = R / 3.0
-    # GPU 路径
+    if R < 2 or H < 8 or W < 8:
+        return rgb8
+    SC = 4
+    h, w = max(2, H // SC), max(2, W // SC)
+    Rs = max(1, int(round(R / SC)))
+    Ss = max(0.6, S / SC)
+    # ---- GPU（torch；有 CUDA 用 CUDA，没有则用 CPU 的 conv2d，仍比 Pillow 快）----
     try:
         import torch
         import torch.nn.functional as _F
-        if torch.cuda.is_available():
-            dev = torch.device('cuda')
-            x = torch.arange(-R, R + 1, dtype=torch.float32, device=dev)
-            kk = torch.exp(-x * x / (2 * S * S))
-            kk = kk / kk.sum()
-            t = torch.from_numpy(rgb8.astype(np.float32) * 257.0).to(dev)
-            t = t.permute(2, 0, 1).unsqueeze(0)
-            kx = kk.view(1, 1, 1, -1).expand(3, 1, 1, -1)
-            ky = kk.view(1, 1, -1, 1).expand(3, 1, -1, 1)
-            tp = _F.pad(t, (R, R, R, R), mode='reflect')
-            low = _F.conv2d(_F.conv2d(tp, ky, groups=3), kx, groups=3)
-            high = t - low
-            high = torch.sign(high) * torch.clamp(torch.abs(high) - dead, min=0.0)
-            out = torch.clamp(low + high, 0, 65535)
-            o = np.clip(np.round(out.squeeze(0).permute(1, 2, 0).cpu().numpy() / 257.0), 0, 255)
-            return o.astype(np.uint8)
+        dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        t = torch.from_numpy(rgb8.astype(np.float32) * 257.0).to(dev).permute(2, 0, 1).unsqueeze(0)
+        small = _F.interpolate(t, size=(h, w), mode='area')
+        x = torch.arange(-Rs, Rs + 1, dtype=torch.float32, device=dev)
+        kk = torch.exp(-x * x / (2 * Ss * Ss))
+        kk = kk / kk.sum()
+        kx = kk.view(1, 1, 1, -1).expand(3, 1, 1, -1)
+        ky = kk.view(1, 1, -1, 1).expand(3, 1, -1, 1)
+        tp = _F.pad(small, (Rs, Rs, Rs, Rs), mode='reflect')
+        low_s = _F.conv2d(_F.conv2d(tp, ky, groups=3), kx, groups=3)
+        low = _F.interpolate(low_s, size=(H, W), mode='bilinear', align_corners=False)
+        high = t - low
+        high = torch.sign(high) * torch.clamp(torch.abs(high) - dead, min=0.0)
+        out = torch.clamp(low + high, 0, 65535)
+        o = np.clip(np.round(out.squeeze(0).permute(1, 2, 0).cpu().numpy() / 257.0), 0, 255)
+        return o.astype(np.uint8)
     except Exception:
         pass
-    # CPU 回退 1：降采样做低通（cv2）
+    # ---- CPU 回退：numpy 降采样低通（exe 里既没 torch 也没 cv2 时靠这条）----
+    # 注意：低通结果**必须留在 float32**。若先量化成 8bit 再乘 257，high = 16bit - low
+    # 就只剩 257 的整数倍，软阈值 dead=192 恒触发 → 输出变成「每像素平移 ±0.75 码」，
+    # 而不是保留高频（v1.3.1 首版 Pillow 方案就踩了这个，实测 changed 86.4% 全是平移）。
     try:
-        import cv2
         img16 = rgb8.astype(np.float32) * 257.0
-        sc = 4
-        small = cv2.resize(img16, (max(1, W // sc), max(1, H // sc)), interpolation=cv2.INTER_AREA)
-        low_s = cv2.GaussianBlur(small, (0, 0), sigmaX=max(S / sc, 0.8), sigmaY=max(S / sc, 0.8),
-                                 borderType=cv2.BORDER_REFLECT_101)
-        low = cv2.resize(low_s, (W, H), interpolation=cv2.INTER_LINEAR)
-        high = img16 - low
-        high = np.sign(high) * np.maximum(np.abs(high) - dead, 0.0)
-        out = np.clip(low + high, 0, 65535)
-        return np.clip(np.round(out / 257.0), 0, 255).astype(np.uint8)
-    except Exception:
-        pass
-    # CPU 回退 2：Pillow 高斯（C 实现；exe 里既没 torch 也没 cv2 时靠这条）
-    # 边界为 Pillow 的 reflect，与 cv2 BORDER_REFLECT_101 的差异在软化半径量级下 <1 码值，
-    # 而台阶软化本身只做 ±0.75 码的软阈值，视觉等价（打包版实测 ΔE 差 <0.02）。
-    try:
-        from PIL import Image, ImageFilter
-        img16 = rgb8.astype(np.float32) * 257.0
-        low = np.empty_like(img16)
-        for _ch in range(3):
-            _im = Image.fromarray(np.ascontiguousarray(img16[..., _ch]))
-            low[..., _ch] = np.asarray(_im.filter(ImageFilter.GaussianBlur(radius=float(S))), np.float32)
+        hs, ws = (H // SC) * SC, (W // SC) * SC
+        # 平均池化降采样（4×），float32
+        small = img16[:hs, :ws].reshape(hs // SC, SC, ws // SC, SC, 3).mean(axis=(1, 3))
+        # 小图上的可分离高斯（半径 Rs、sigma Ss），逐轴一维卷积
+        xx = np.arange(-Rs, Rs + 1, dtype=np.float32)
+        kk = np.exp(-xx * xx / (2.0 * Ss * Ss))
+        kk /= kk.sum()
+        sh, sw = small.shape[:2]
+        pd = np.pad(small, ((Rs, Rs), (0, 0), (0, 0)), mode='edge')
+        tmp = np.zeros_like(small)
+        for k, wgt in enumerate(kk):
+            tmp += wgt * pd[k:k + sh]
+        pd = np.pad(tmp, ((0, 0), (Rs, Rs), (0, 0)), mode='edge')
+        sm = np.zeros_like(tmp)
+        for k, wgt in enumerate(kk):
+            sm += wgt * pd[:, k:k + sw]
+        # 双线性上采样回原尺寸：Pillow 'F' 模式 resize（C 实现，保持 float32 不量化）
+        from PIL import Image as _Img
+        low = np.empty((H, W, 3), np.float32)
+        for _c in range(3):
+            _im = _Img.fromarray(np.ascontiguousarray(sm[..., _c]))
+            low[..., _c] = np.asarray(_im.resize((W, H), _Img.BILINEAR), np.float32)
         high = img16 - low
         high = np.sign(high) * np.maximum(np.abs(high) - dead, 0.0)
         out = np.clip(low + high, 0, 65535)
         return np.clip(np.round(out / 257.0), 0, 255).astype(np.uint8)
     except Exception:
         return rgb8
-
 
 
 # 全局只读资源（线程安全）
@@ -260,10 +339,9 @@ def configure_target(icc_path=None, lut_dir=None):
         LUT_PATH, LUT_PATH_HI = lo, hi
     with _LUT_LOCK:
         _LUTS.clear()
-    try:
+    with _ICC_FAMILY_LOCK:
         _ICC_FAMILY.clear()
-    except Exception:
-        pass
+        _ICC_FAMILY_LOCKS.clear()
     if hasattr(_TLS, 'kb'):
         _TLS.kb = {}
     if hasattr(_TLS, 'lc'):
@@ -320,9 +398,9 @@ def _get_kb(icc_bytes, cmyk_source=False):
         if not icc_bytes and not os.path.isfile(JC):
             raise RuntimeError('未找到目标 ICC：%s（用 --icc 指定，或先构建 LUT）' % JC)
         if icc_bytes:
-            p = os.path.join(os.environ['TEMP'], '_app_src_%s.icc' % sig[:12])
+            p = os.path.join(tempfile.gettempdir(), '_app_src_%s.icc' % sig[:12])
             if not os.path.exists(p):
-                open(p, 'wb').write(icc_bytes)
+                _atomic_write_bytes(p, icc_bytes)   # 并发安全（旧实现直接 truncate 同一文件）
             src = p
         else:
             src = JC if cmyk_source else SRGB_PATH
@@ -340,17 +418,29 @@ def _sample_rgb_lab(rgb, step=16):
 
 
 def _sample_cmyk_lab(cmyk8, icc_bytes, step=16):
-    """采样 CMYK -> Lab（源 A2B，与扫描口径一致）。"""
-    kb = _get_kb(icc_bytes, cmyk_source=True)
+    """采样 CMYK -> Lab（**源 ICC 的 A2B**，与全图分色口径一致）。
+
+    v1.3.1 修：旧实现 `_get_kb(icc_bytes, cmyk_source=True)` 再调 `_cmyk2lab`，
+    而 KBooster._cmyk2lab 走的是 `t_dst2lab`（**目标 Japan** → Lab），于是异族源
+    （SWOP 等）的采样 Lab 是按 Japan 解释的 —— 实测 SWOP 源与真实源 A2B 差 ΔE 均 7.0、
+    20% 采样点的 C*>5 判定翻转，会选错 lo/hi 路线。这里改为与全图同一条源 A2B。
+    """
     H, W = cmyk8.shape[:2]
     ys = np.arange(0, H, step)
     xs = np.arange(0, W, step)
-    samp = cmyk8[ys][:, xs].reshape(-1, 4).astype(np.float64) / 255.0
-    return kb._cmyk2lab(samp)
+    samp = np.ascontiguousarray(cmyk8[ys][:, xs], np.uint8).reshape(1, -1, 4)
+    lab = _cmyk_lab_full(samp, icc_bytes)
+    if lab is not None:
+        return lab
+    # 回退（仅源 profile 打不开时）：退回旧口径（假定源=目标），保证不抛异常
+    kb = _get_kb(icc_bytes, cmyk_source=True)
+    c01 = samp.reshape(-1, 4).astype(np.float32) / np.float32(255.0)
+    return kb._cmyk2lab(c01)
 
 
 # ---------- ICC 同族检测（E 方案前提） ----------
 _ICC_FAMILY = {}
+_ICC_FAMILY_LOCKS = {}          # 每个 ICC md5 一把锁：同一 profile 只算一次，不同 profile 不互相阻塞
 _ICC_FAMILY_LOCK = threading.Lock()
 # 5^4 = 625 点代表性网格：覆盖 C/M/Y/K 全组合，用于比较两个 profile 的分色行为
 _ICC_GRID = np.stack(np.meshgrid(*([np.linspace(0.0, 1.0, 5)] * 4), indexing='ij'),
@@ -368,6 +458,8 @@ def icc_family_delta(icc_bytes):
 
     实现用**轻量 A2B transform**（只建 transform，不建 KBooster）：
     15.7ms vs 61.2ms（4×），结果完全一致。按 ICC md5 缓存，整批只算一次。
+    v1.3.1：计算段按 key 加锁（旧实现锁外计算 → 同 ICC 多线程重复计算 + 临时文件竞态，
+    且失败结果 None 会写进缓存让整批按异族处理）。
     """
     if not icc_bytes:
         return None
@@ -375,31 +467,35 @@ def icc_family_delta(icc_bytes):
     with _ICC_FAMILY_LOCK:
         if key in _ICC_FAMILY:
             return _ICC_FAMILY[key]
-    val = None
-    try:
-        lc, _ = _tls()
-        grid16 = float_to_cmyk16(_ICC_GRID)
-
-        def _lab_of(b):
-            p = os.path.join(tempfile.gettempdir(),
-                             '_icc_fam_%s.icc' % hashlib.md5(b).hexdigest()[:10])
-            if not os.path.exists(p):
-                tmp = p + '.tmp'
-                with open(tmp, 'wb') as f:
-                    f.write(b)
-                os.replace(tmp, p)
-            h = lc.open(p)
-            t = lc.xform(h, TYPE_CMYK16, lc.h_lab, TYPE_LAB16)
-            return lab16_to_float(lc.apply(t, grid16, 3))
-
-        lab_src = _lab_of(icc_bytes)
-        lab_jc = _lab_of(jicc())
-        val = float(np.median(np.linalg.norm(lab_src - lab_jc, axis=1)))
-    except Exception:
+        lk = _ICC_FAMILY_LOCKS.get(key)
+        if lk is None:
+            lk = _ICC_FAMILY_LOCKS[key] = threading.Lock()
+    with lk:
+        with _ICC_FAMILY_LOCK:
+            if key in _ICC_FAMILY:
+                return _ICC_FAMILY[key]
         val = None
-    with _ICC_FAMILY_LOCK:
-        _ICC_FAMILY[key] = val
-    return val
+        try:
+            lc, _ = _tls()
+            grid16 = float_to_cmyk16(_ICC_GRID)
+
+            def _lab_of(b):
+                p = os.path.join(tempfile.gettempdir(),
+                                 '_icc_fam_%s.icc' % hashlib.md5(b).hexdigest()[:10])
+                if not os.path.exists(p):
+                    _atomic_write_bytes(p, b)   # 唯一临时名 + 原子替换（并发安全）
+                h = lc.open(p)
+                t = lc.xform(h, TYPE_CMYK16, lc.h_lab, TYPE_LAB16)
+                return lab16_to_float(lc.apply(t, grid16, 3))
+
+            lab_src = _lab_of(icc_bytes)
+            lab_jc = _lab_of(jicc())
+            val = float(np.median(np.linalg.norm(lab_src - lab_jc, axis=1)))
+        except Exception:
+            val = None
+        with _ICC_FAMILY_LOCK:
+            _ICC_FAMILY[key] = val
+        return val
 
 
 # ---------- Photoshop 辅助（CMYK PSD 拼合，可选） ----------
@@ -434,9 +530,9 @@ def _cmyk_to_rgb(cmyk8, icc_bytes):
     """CMYK uint8 -> RGB uint8（用 lcms，嵌入 ICC 或 Japan 假设）。"""
     lc, _ = _tls()
     if icc_bytes:
-        p = os.path.join(os.environ['TEMP'], '_cmyk_%s.icc' % hashlib.md5(icc_bytes).hexdigest()[:10])
+        p = os.path.join(tempfile.gettempdir(), '_cmyk_%s.icc' % hashlib.md5(icc_bytes).hexdigest()[:10])
         if not os.path.exists(p):
-            open(p, 'wb').write(icc_bytes)
+            _atomic_write_bytes(p, icc_bytes)
         src = p
     else:
         src = JC
@@ -454,6 +550,43 @@ def psd_color_mode(path):
     return int(PSDImage.open(path).color_mode)
 
 
+# Pillow 的 16bit **灰度**模式（彩色 16bit TIFF 会被 Pillow 正常降成 'RGB'）
+_PIL_16BIT_MODES = ('I', 'I;16', 'I;16B', 'I;16L', 'I;16N', 'F')
+
+
+def _pil16_to_rgb8(im):
+    """Pillow 16bit 灰度（I;16 等）→ uint8 RGB：按 65535→255 线性归一化。
+
+    v1.3.1 修：旧代码直接 `im.convert('RGB')`，而 Pillow 对 I;16 是**裁剪到 0..255**
+    （>255 全变白），16bit 灰度源整图变白（实测 mean=254.5）。这里按位深缩放：
+    uint16 用整数 `(v+128)//257`（65535 = 255×257，逐位精确且不产生 float 临时大数组，
+    按 1024 行分块控制内存）；其它整型/浮点模式按值域判断后缩放。
+    """
+    arr = np.asarray(im)
+    if arr.dtype == np.uint16:
+        H, W = arr.shape
+        out = np.empty((H, W, 3), np.uint8)
+        for y0 in range(0, H, 1024):
+            y1 = min(H, y0 + 1024)
+            a8 = ((arr[y0:y1].astype(np.uint32) + 128) // 257).astype(np.uint8)
+            out[y0:y1, :, 0] = a8
+            out[y0:y1, :, 1] = a8
+            out[y0:y1, :, 2] = a8
+        return out
+    a = arr.astype(np.float64)
+    mx = float(np.nanmax(a)) if a.size else 0.0
+    if mx <= 1.0:
+        a = a * 255.0
+    elif mx <= 255.0:
+        pass
+    elif mx <= 65535.0:
+        a = a * (255.0 / 65535.0)
+    else:
+        a = a * (255.0 / max(mx, 1.0))
+    a = np.clip(np.round(a), 0, 255).astype(np.uint8)
+    return np.stack([a, a, a], -1)
+
+
 def load_image(path, use_ps=False):
     """返回 (rgb uint8 HxWx3, alpha uint8 HxW, icc_bytes, warnings list, is_cmyk, src_lab_samp, src_cmyk)。
 
@@ -461,6 +594,8 @@ def load_image(path, use_ps=False):
     src_lab_samp = 源 Lab 采样（与扫描分流同口径）。
     src_cmyk = 原图 CMYK (N,4) uint8（仅 CMYK 源），其它为 None。
     src_icc  = 原图 CMYK profile（仅 CMYK 源），用于「取消重分色」时原样输出不变色。
+    v1.3.1：PIL 分支先按 EXIF Orientation 转正；16bit 灰度（I;16 等）按 /257 归一化
+    （旧代码 convert('RGB') 会把 >255 的像素裁成白）。
     """
     warns = []
     ext = os.path.splitext(path)[1].lower()
@@ -515,9 +650,13 @@ def load_image(path, use_ps=False):
             raise RuntimeError('PSD 无法合成（没有可见图层）')
         rgba = comp.convert('RGBA')
         arr = np.array(rgba)
-        src_lab = _sample_cmyk_lab(arr[..., :3], None) if cm == 4 else _sample_rgb_lab(arr[..., :3])
+        # 回退路径拿到的是 psd-tools 合成的 **RGB** 值（不是原始 CMYK），采样必须走 RGB 口径；
+        # 旧代码在这里把 RGB 传给 _sample_cmyk_lab → reshape(-1,4) 报错/错位（B11）
+        src_lab = _sample_rgb_lab(arr[..., :3])
+        if cm == 4:
+            warns.append('psd-tools 回退：Lab 采样按 RGB 口径（无原始 CMYK）')
         return arr[..., :3], arr[..., 3], None, warns, (cm == 4), src_lab, None, None, None
-    im = Image.open(path)
+    im = ImageOps.exif_transpose(Image.open(path))   # EXIF Orientation=6/8 的源先转正（无 EXIF 时无副作用）
     icc = im.info.get('icc_profile')
     if im.mode == 'CMYK':
         cmyk8 = np.array(im.convert('CMYK'))
@@ -529,6 +668,12 @@ def load_image(path, use_ps=False):
             rgb = _cmyk_to_rgb(cmyk8, icc)
         return (rgb, np.full(rgb.shape[:2], 255, np.uint8), None, warns, True,
                 _sample_cmyk_lab(cmyk8, icc), cmyk_flat, icc, lab_full)
+    if im.mode in _PIL_16BIT_MODES:
+        # 16bit 灰度：Pillow convert('RGB') 会裁剪成白，必须自己归一化（B9）
+        rgb = _pil16_to_rgb8(im)
+        warns.append('16bit 灰度源：按 /257 归一化到 8bit')
+        return (rgb, np.full(rgb.shape[:2], 255, np.uint8), icc, warns, False,
+                _sample_rgb_lab(rgb), None, None, None)
     if im.mode in ('RGBA', 'LA', 'P', 'PA') or 'transparency' in im.info:
         rgba = im.convert('RGBA')
         arr = np.array(rgba)
@@ -557,12 +702,13 @@ def _pure_k_crit(c, k_hi=0.93, floor=0.06):
     return k_room * np.sqrt(cmy[:, 0] * cmy[:, 1] * cmy[:, 2])
 
 
-def _pure_k_blend(out, src_cmyk, H, W, protect_v=None, pk_band=None):
+def _pure_k_blend(out, src_cmyk, protect_v=None, pk_band=None):
     """纯 K / 单色保护：v < PROTECT_V 完全保留原 CMYK，PROTECT_V~+PK_BAND 之间 smoothstep 过渡。
 
     v 很小 = 纯 K 线稿 / 单色高饱和 / K 已足 → 原样保留（ΔE=0、TAC 不变）
     v 较大 = 复合色 → 走 LUT 增黑降 TAC
     protect_v / pk_band: 不传则用模块级 PROTECT_V / PK_BAND（旧行为）。
+    v1.3.1：删掉未使用的 H/W 参数。
     """
     _pv = PROTECT_V if protect_v is None else float(protect_v)
     _pb = PK_BAND if pk_band is None else float(pk_band)
@@ -575,10 +721,10 @@ def _pure_k_blend(out, src_cmyk, H, W, protect_v=None, pk_band=None):
 
 
 def _k_no_regress(out, src_cmyk, band=None):
-    """E 方案：LUT 提议的 K 低于原图 → 逐像素保留原分色（「K 不倒退」。
+    """E 方案：LUT 提议的 K 低于原图 → 逐像素保留原分色（「K 不倒退」）。
 
-    返回 (out, w)。w 是「保护权重」，供 ΔE 保险丝只检查被混合过的像素——
-    w=0 的像素 out 原封不动就是 LUT 结果，保险丝不需要回读它们。
+    返回校正后的 out（v1.3.1：不再返回保护权重 w —— ΔE 保险丝已移到全部保护之后，
+    需要对整图回读，不再只查被混合过的像素）。
 
     与 `_pure_k_blend` 的区别：
       · `_pure_k_blend` 看「这个像素还剩多少 CMY 可换」（v 判据），保护纯K/单色；
@@ -598,10 +744,10 @@ def _k_no_regress(out, src_cmyk, band=None):
     reg = np.maximum(c[:, 3] - out[:, 3], 0.0)
     t = np.clip(reg * np.float32(1.0 / band), 0.0, 1.0)
     w = (t * t * (3.0 - 2.0 * t)).astype(np.float32)[:, None]
-    return out * (1.0 - w) + c * w, w
+    return out * (1.0 - w) + c * w
 
 
-def _split_ratio(lab_s, thr, kb=None, cmyk01=None, color_c_thr=None):
+def _split_ratio(lab_s, thr, color_c_thr=None):
     """彩色面积占比 → (colored, use_hi)。
 
     v5.13 起改用 C* 面积占比，替代 v5.6 的「v 判据面积占比」：
@@ -610,10 +756,10 @@ def _split_ratio(lab_s, thr, kb=None, cmyk01=None, color_c_thr=None):
 
     v 判据要求「四色同时高 + K 不足」，对暗调彩图（B2A 给的 K 已高）和单通道饱和
     （CMY 不全高）会系统性判成"低饱和"；实测 22 张有标签样本旧判据错 10 张，
-    C* 判据 22/22 全对。而且只看源 Lab，与 ICC/LUT 无关，省掉一次 B2A（~30ms）。
+    C* 判据 22/22 全对。而且只看源 Lab，与 ICC/LUT 无关。
 
     color_c_thr：C* 门槛，None 时用模块级 COLOR_C_THR（v5.13ab 起可由 config 覆盖）。
-    kb / cmyk01：向后兼容保留，不再使用。
+    v1.3.1：删掉未使用的 kb / cmyk01 参数（旧调用点因此每张 CMYK 源白转一次整图 float64）。
     """
     lab = np.asarray(lab_s, np.float64)
     c_thr = COLOR_C_THR if color_c_thr is None else float(color_c_thr)
@@ -642,7 +788,8 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
     src_icc:  原图 CMYK profile（仅 CMYK 源），用于同族判定。
     info_out: 可选 dict，回填 use_e / icc_family，供上层报告用。
     分流/R2判断/回读de 用离散采样（约 30 万点），不参与输出像素计算。"""
-    _init_bf()
+    if R2_ENABLE:
+        _init_bf()
     # ---- 参数来源：给了 cfg 就用 cfg，否则回退模块级常量（双轨，旧行为不变）----
     _noise_lv = cfg.noise_level if cfg is not None else NOISE_LEVEL
     _noise_lab = cfg.noise_level * 100.0 if cfg is not None else NOISE_LAB
@@ -657,21 +804,36 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
     # ---- 先判 E 方案（决定是否加噪点，v5.9：判断提前）----
     fam = icc_family_delta(src_icc) if (src_cmyk is not None and E_ENABLE) else None
     use_e = (src_cmyk is not None) and (fam is not None) and (fam < E_ICC_FAMILY_TOL)
+    # ---- E 方案前提校验：源 A2B 失败则必须显式降级（不能仍按 E 方案报告）----
+    full_ok = (src_lab_full is not None) and (len(src_lab_full) == H * W)
+    if use_e and not full_ok:
+        use_e = False
+        if info_out is not None:
+            info_out['source_lab_failed'] = True
     # ---- Lab 获取：只有 E 方案不加噪点，其余全部分支都在 16bit 域加噪 ----
-    if use_e and src_lab_full is not None and len(src_lab_full) == H * W:
+    _soft_on = (cfg.step_soften_enable if cfg is not None else STEP_SOFTEN_ENABLE)
+    if use_e:
         # E 方案（同族 CMYK）：直接用源 profile 的 A2B，不加噪点、不走 RGB 往返
         lab0 = np.asarray(src_lab_full, np.float32).reshape(H * W, 3)
-    elif src_lab_full is not None and len(src_lab_full) == H * W:
+    elif full_ok:
         # CMYK 源·异族/无ICC：源 profile 的 A2B 精确 Lab + Lab 域微扰（不走 RGB 往返）
         lab0 = np.asarray(src_lab_full, np.float32).reshape(H * W, 3).copy()
         if _noise_lab > 0:
             _rng = np.random.default_rng(0)
             lab0 += _rng.uniform(-_noise_lab, _noise_lab, lab0.shape).astype(np.float32)
     else:
-        # RGB 源：先做 RGB 域提亮（8bit），再在 16bit 域加噪后 A2B
-        _rgb_in = bf.apply_rgb_add_curve(rgb) if _rgb_lighten else rgb
+        # RGB 源（或 CMYK 源·源 A2B 失败的回退）：先 RGB 提亮（仅 RGB 源）→ 台阶软化
+        # → **只做一次**全图 A2B。
+        # v1.3.1：旧实现先算一次 lab0，软化后又重算一次；第一次结果只有「采样缺失」兜底
+        # 分支会用到，而 RGB 源必有采样 → 那次 A2B 恒被丢弃（实测 12.8MP 白花 1.5s）。
+        # is_cmyk=True 时不做曲线提亮（文档承诺；旧实现回退路径会误加提亮）。
+        _rgb_in = bf.apply_rgb_add_curve(rgb) if (_rgb_lighten and not is_cmyk) else rgb
+        if _soft_on and (src_cmyk is None):
+            try:
+                _rgb_in = _step_soften(_rgb_in)
+            except Exception:
+                pass
         lab0 = kb.rgb8_to_lab(_rgb_in, noise=_noise_lv, seed=0)
-        _rgb_keep = _rgb_in      # v5.13y：lo 路径可能需要台阶软化后重算
     # 采样索引（~30 万点）
     step = max(1, int(np.sqrt((H * W) / 300000.0)))
     ys = np.arange(0, H, step)
@@ -680,24 +842,11 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
         lab_s = src_lab_samp
     else:
         lab_s = lab0.reshape(H, W, 3)[ys][:, xs].reshape(-1, 3)
-    # 分流（采样）：v 判据面积占比（v5.6 A 方案）
-    #   colored = mean(C* > 5)；> thr → 高饱和图（v5.13）
-    # CMYK 源直接用原 CMYK 的采样；RGB 源在 _split_ratio 内部走 B2A（~30ms）
-    if src_cmyk is not None:
-        c_samp = np.asarray(src_cmyk, np.float64).reshape(H, W, 4)[ys][:, xs].reshape(-1, 4) / 255.0
-    else:
-        c_samp = None
-    ratio, use_hi = _split_ratio(lab_s, thr, kb, cmyk01=c_samp,
+    # 分流（采样）：colored = mean(C* > 5)；> thr → 高饱和图（v5.13）
+    # v1.3.1：删掉只为 _split_ratio 准备却从未使用的 c_samp（旧代码每张 CMYK 源都把
+    # 整图转 float64：12MP 白占 366MB 临时内存 + 0.085s）。
+    ratio, use_hi = _split_ratio(lab_s, thr,
                                  color_c_thr=(cfg.color_c_thr if cfg is not None else None))
-    # v5.13z：RGB 源（lo 与 hi 都做）→ 台阶软化后重算 Lab；CMYK 源不动
-    # v5.13ab-S1：开关可由 cfg 覆盖（config.step_soften_enable），未给 cfg 时用模块常量
-    _soft_on = (cfg.step_soften_enable if cfg is not None else STEP_SOFTEN_ENABLE)
-    if _soft_on and (src_lab_full is None) and (src_cmyk is None):
-        try:
-            _rgb_soft = _step_soften(_rgb_keep)
-            lab0 = kb.rgb8_to_lab(_rgb_soft, noise=_noise_lv, seed=0)
-        except Exception:
-            pass
     # v5.4 E 方案 / fam / use_e 已在函数开头算好（v5.9 提前，用于决定是否加噪点）
     # 曲线 / LUT（全量——参与输出）
     # v5.2: R2 默认关闭（R2_ENABLE=False），色域外交给 B2A 自带的 roll-off 软压缩。
@@ -717,25 +866,29 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
     # K 不倒退（E 方案）：LUT 相对原图把 K 砍了就保留原像素
     if use_e:
         try:
-            out, _w_pk = _k_no_regress(out, src_cmyk)
-            # 保险丝：回读 ΔE，超标像素回退原分色（同族下回退 ΔE≈0）。
-            # 必须**全图**复查，不能只查 w>0 —— 实测 p3 有 4.44% 的像素 w=0 却
-            # ΔE 2.86，那是 LUT 129³ 插值误差（不是混合引入的），全靠这一步兜住。
-            # 代价：全量 A2B，14MP 约 1.5s，是 E 方案唯一的大开销，但省不掉。
-            if E_DE_FUSE is not None:
-                de_fuse = np.linalg.norm(kb._cmyk2lab(out) - lab_c, axis=1)
-                bad = de_fuse > E_DE_FUSE
-                if bad.any():
-                    c_fb = np.asarray(src_cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / 255.0)
-                    out[bad] = c_fb[bad]
+            out = _k_no_regress(out, src_cmyk)
         except Exception:
             use_e = False
     # 纯 K 软保护（方案 2，只对 CMYK 源；RGB 源没有「原 K」，src_cmyk 为 None）
     if src_cmyk is not None and PURE_K_PROTECT:
         try:
-            out = _pure_k_blend(out, src_cmyk, H, W, protect_v=_protect_v, pk_band=_pk_band)
+            out = _pure_k_blend(out, src_cmyk, protect_v=_protect_v, pk_band=_pk_band)
         except Exception:
             pass
+    # ΔE 保险丝：放在**全部保护之后**，一次全图回读覆盖 LUT + K不倒退 + 纯K 的全部改动。
+    # 必须**全图**复查，不能只查「被混合过的像素」—— 实测 p3 有 4.44% 的像素没被混合
+    # 但 ΔE 2.86，那是 LUT 插值误差，全靠这一步兜住。代价：一次全量 A2B（14MP 约 1.5s）。
+    # v1.3.1：旧实现在 pure-K 保护之前熔断，pure-K 过渡带引入的偏差不再受保护（B8）。
+    if use_e and E_DE_FUSE is not None:
+        try:
+            de_fuse = np.linalg.norm(kb._cmyk2lab(out) - lab_c, axis=1)
+            bad = de_fuse > E_DE_FUSE
+            if bad.any():
+                c_fb = np.asarray(src_cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / 255.0)
+                out[bad] = c_fb[bad]
+        except Exception:
+            if info_out is not None:
+                info_out['de_fuse_failed'] = True
     if info_out is not None:
         info_out['use_e'] = bool(use_e)
         info_out['icc_family'] = fam
@@ -747,13 +900,32 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
     return out, float(de_s.mean()), float(de_s.max()), float(ratio), bool(use_hi)
 
 
+_DITHER_BLOCK = 256       # 行分块：峰值内存 O(W*block)，不再整图 float64
+
+
 def _dither8(cmyk01, H, W):
-    """float CMYK (N,4) → 8bit (H,W,4)，带 Bayer 8×8 抖动（±0.5 码值）。
+    """float CMYK (N,4) → 8bit (H,W,4)，带 Bayer 8×8 有序抖动。
 
     v4.8: 之前 save_jpg/save_psd 直接 round，SKILL 里写的抖动其实没生效——这里补上。
-    抖动只影响浅灰过渡带，不改变分色精度（ΔE 变化 <0.1）。
+    v1.3.1：8×8 阈值常量按通道相位预计算一次（旧实现每次 np.tile 出 H×W 的 float64，
+    12.8MP ≈100MB，再乘 64/65535 四通道循环）；并按 256 行分块控制峰值内存。
+    数学与 kboost.quantize_dither 逐位相同：floor(clip(v)*65535/257 + frac)，
+    frac = ((Bayer+phase[ch]) % 64 + 0.5) / 64（四通道不同相位，避免网点同相）。
     """
-    return KBooster.quantize_dither(np.asarray(cmyk01, np.float32).reshape(-1, 4), H, W)
+    v = np.asarray(cmyk01, np.float32).reshape(-1, 4)
+    v16 = np.clip(v, 0.0, 1.0) * np.float32(65535.0)
+    out = np.empty((H, W, 4), np.uint8)
+    rows8 = np.arange(H) % 8
+    cols8 = np.arange(W) % 8
+    for y0 in range(0, H, _DITHER_BLOCK):
+        y1 = min(H, y0 + _DITHER_BLOCK)
+        bh = y1 - y0
+        rr = rows8[y0:y1][:, None]
+        for ch in range(4):
+            frac = _BAYER_FRAC8_ALL[ch][rr, cols8[None, :]] * 257.0   # (bh, W) float64
+            d16 = v16[y0 * W:y1 * W, ch].reshape(bh, W).astype(np.float64) + frac
+            out[y0:y1, :, ch] = np.clip(np.floor(d16 / 257.0), 0, 255).astype(np.uint8)
+    return out
 
 
 def save_jpg(cmyk01, H, W, path, dpi=300, icc=None, dither=True):
@@ -767,7 +939,7 @@ def _save_psd_via_ps(cmyk01, alpha, H, W, path):
     """[回退] 用 Photoshop 脚本合成透明 PSD。
     流程：CMYK TIFF + alpha PNG → PS 脚本：新建 alpha 通道 → 载入选区 → 反选清除 → 存 PSD。
     只在内置写入器失败时调用（正常流程不需要启动 PS）。"""
-    import subprocess, tempfile, uuid, time
+    import subprocess, tempfile, time
     if not _ps_available():
         raise RuntimeError('输出透明 PSD 需要 Photoshop（pytoshop 方案 PS 打开错色，已弃用）')
     tmpdir = tempfile.mkdtemp(prefix='psd_')
@@ -881,16 +1053,15 @@ def process_file(src, outdir, prefix='', progress=None, use_ps=False, out_stem=N
         progress('处理中: %s (%dx%d%s%s)' % (name, W, H, ' 有透明' if trans else '',
                                        ' CMYK源(不曲线)' if is_cmyk else ''))
     # CMYK 源：不做重分色 —— 原图 CMYK 已经是印刷分色，绕 Lab 重算只会丢失它自己的 K/降不了 TAC
+    # （NOT_RESEPARATE_CMYK 目前恒为 False，保留为调试分支）
     if src_cmyk is not None and NOT_RESEPARATE_CMYK:
         cmyk = np.asarray(src_cmyk, np.float32) * np.float32(1.0 / 255.0)
         thr_v = LOW_SAT_RATIO if low_sat_ratio is None else float(low_sat_ratio)
         if cfg is not None and low_sat_ratio is None:
             thr_v = cfg.split_threshold
         try:
-            st = max(1, int(np.sqrt((H * W) / 300000.0)))
-            ys, xs = np.arange(0, H, st), np.arange(0, W, st)
-            c_samp = np.asarray(src_cmyk, np.float64).reshape(H, W, 4)[ys][:, xs].reshape(-1, 4) / 255.0
-            ratio, use_hi = _split_ratio(src_lab, thr_v, _get_kb(None), cmyk01=c_samp)
+            ratio, use_hi = _split_ratio(
+                src_lab, thr_v, color_c_thr=(cfg.color_c_thr if cfg is not None else None))
         except Exception:
             ratio, use_hi = 1.0, False
         de_m = de_x = 0.0
@@ -908,6 +1079,10 @@ def process_file(src, outdir, prefix='', progress=None, use_ps=False, out_stem=N
             fam_txt = ('%.3f' % info['icc_family']) if info.get('icc_family') is not None else '?'
             warns.append('E 方案：同族 CMYK 源，固定低饱和 LUT + 逐像素 K 不倒退'
                          '（源 ICC 与 Japan 的 A2B 中位差 %s）' % fam_txt)
+        if info.get('source_lab_failed'):
+            warns.append('警告：源 ICC 的 A2B 失败，已退回 RGB 近似路径（E 方案未启用）')
+        if info.get('de_fuse_failed'):
+            warns.append('警告：ΔE 保险丝回读异常，本图未做全图熔断')
     pre = prefix_hi if (use_hi and prefix_hi is not None) else prefix
     os.makedirs(outdir, exist_ok=True)
     if trans:
@@ -996,8 +1171,10 @@ def process_files_parallel(files, outdir, prefix='', max_workers=MAX_WORKERS, pr
     for t, p in zip(tasks, px):
         (small if p <= SMALL_PX else big).append((t, p))
     if len(small) >= 2:
-        # 按内存预算自动降并发：单张峰值 ≈ 55 字节/像素（float32 全链路）
-        est = sorted((p * 55 for _, p in small), reverse=True)
+        # 按内存预算自动降并发：单张峰值实测 ≈170 B/px（开发 GPU 路径）/ 360 B/px（发布纯 CPU）。
+        # v1.3.1：旧值 55 B/px 低估 3~6.5 倍，8 线程 24MP 实占 30~70GB 会 OOM。
+        bpp = peak_bytes_per_px()
+        est = sorted((p * bpp for _, p in small), reverse=True)
         workers = min(max_workers, len(small))
         while workers > 1 and sum(est[:workers]) > MEM_BUDGET:
             workers -= 1

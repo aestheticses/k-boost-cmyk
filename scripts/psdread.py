@@ -153,10 +153,13 @@ def read_composite(path, undo_invert=True, flatten_white=True):
     arr = _decode_channel(data[pos:], ch, H, W, depth, version, comp)
     px = np.transpose(arr, (1, 2, 0))
     maxv = 255 if depth == 8 else 65535
-    if mode == MODE_CMYK and undo_invert:
-        # PSD 的 CMYK 是反相存储（255 = 0% 墨），换回正墨量
-        px = (maxv - px).astype(px.dtype)
     base = {MODE_CMYK: 4, MODE_RGB: 3, MODE_GRAY: 1}.get(mode, ch)
+    if mode == MODE_CMYK and undo_invert:
+        # PSD 的 CMYK 是反相存储（255 = 0% 墨），换回正墨量。
+        # 只反相颜色通道：alpha 通道也是 0~255 正存储，一起反相会把 alpha 翻成
+        # 255-alpha，flatten_white 时整图被乘成 0（实测读回 [0,0,0,0]）。
+        px = px.copy()
+        px[..., :base] = maxv - px[..., :base]
     if flatten_white and ch > base:
         alpha = px[..., base].astype(np.float32) / maxv
         color = px[..., :base].astype(np.float32) * alpha[..., None]

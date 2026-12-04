@@ -154,13 +154,39 @@ LIFT_MODE = 'anchor'  # 'anchor' = v5.12 新方案；'legacy' = v5.7 静态鼓�
 _LAST_ANCHOR = None   # 最近一次提亮用到的 Lmin<pct>，供上层报告
 
 
+# ---- v1.3.1：RGB 提亮查表化 ----
+# 原实现逐像素算 sRGB→线性（pow 2.4）、Y→L*（cbrt，还转 float64）、L*→sRGB8（pow 1/2.4），
+# 12.8MP 上约 1 亿次超越函数 → 实测 3.95s。改为三张预计算表 + 线性插值：
+#   sRGB8→线性 256 项（输入本来就只有 256 种取值）、Y→L* 4096 项、L*→sRGB8 10001 项。
+# 实测 12.8MP 3.95s → 1.49s，与原实现最大差 1 个码值。
+_LIN = None          # uint8 sRGB -> 线性 0..1
+_YL = None           # Y 0..1 -> L*（4096 级，线性插值）
+_LS = None           # L* 0..100（0.01 步）-> sRGB 8bit 浮点
+_LG = None           # L* 网格（10001 点）
+
+
+def _lift_tables():
+    global _LIN, _YL, _LS, _LG
+    if _LIN is not None:
+        return
+    x = np.arange(256, dtype=np.float64) / 255.0
+    _LIN = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    _YL = _y_to_Lstar(np.arange(4096, dtype=np.float64) / 4095.0).astype(np.float32)
+    _LG = np.arange(0.0, 100.0 + 0.005, 0.01, dtype=np.float32)
+    _LS = _lin_to_srgb8(_Lstar_to_Y(_LG.astype(np.float64))).astype(np.float32)
+
+
 def _lstar_of(rgb8):
-    """uint8 RGB → L*（sRGB 线性亮度近似，与 _build_rgb_add_lut 口径一致）。"""
-    f = rgb8.astype(np.float32) * np.float32(1.0 / 255.0)
-    Y = (np.float32(0.2126) * _srgb_to_lin(f[..., 0]) +
-         np.float32(0.7152) * _srgb_to_lin(f[..., 1]) +
-         np.float32(0.0722) * _srgb_to_lin(f[..., 2]))
-    return _y_to_Lstar(Y)
+    """uint8 RGB → L*（查表版；与逐点计算差 <0.005 L*）。"""
+    _lift_tables()
+    lin = _LIN[rgb8]
+    Y = (np.float32(0.2126) * lin[..., 0] + np.float32(0.7152) * lin[..., 1] +
+         np.float32(0.0722) * lin[..., 2])
+    q = np.clip(Y, 0.0, 1.0) * np.float32(4095.0)
+    i0 = q.astype(np.int32)
+    fr = q - i0
+    i1 = np.minimum(i0 + 1, 4095)
+    return _YL[i0] * (1.0 - fr) + _YL[i1] * fr
 
 
 def _lift_percentile(L):
@@ -211,6 +237,7 @@ def apply_rgb_add_curve(rgb8):
     LIFT_MODE='legacy'（v5.7）：静态 PCHIP 鼓包，保留作回归对照。
     """
     global _RGB_ADD_CACHE, _LAST_ANCHOR
+    _lift_tables()
     L = _lstar_of(rgb8)
     if LIFT_MODE == 'legacy':
         if _RGB_ADD_CACHE is None:
@@ -226,11 +253,17 @@ def apply_rgb_add_curve(rgb8):
     # 强行映射会让 Lmin1 从 11.9 掉到 11.8、L*<12 占比从 1.0% 涨到 3.8%），直接不动。
     if anchor >= LIFT_FLOOR:
         return rgb8
-    Lp = _lift_map(L, anchor)          # 目标亮度
-    # 一次加性修正，不迭代（加性增量按中性灰反解，彩色像素落点残差均 0.13 L*、p99 0.34）
-    d = (_lin_to_srgb8(_Lstar_to_Y(np.clip(Lp, 0, 100))) -
-         _lin_to_srgb8(_Lstar_to_Y(np.clip(L, 0, 100))))
-    out = np.clip(rgb8.astype(np.float32) + d.astype(np.float32)[..., None], 0.0, 255.0)
+    # 合并增量表：d(L) = srgb8(lift_map(L)) - srgb8(L)。anchor 每图一个值，
+    # 表只有 10001 项，比「两次全图查表」省一半 gather（实测 1.90s → 1.49s）。
+    Lp = _lift_map(_LG, anchor)
+    idx = np.clip(Lp * np.float32(100.0) + 0.5, 0, 10000).astype(np.int32)
+    dtab = (_LS[idx] - _LS).astype(np.float32)
+    q = np.clip(L, 0.0, 100.0) * np.float32(100.0)
+    i0 = q.astype(np.int32)
+    fr = q - i0
+    i1 = np.minimum(i0 + 1, 10000)
+    d = dtab[i0] * (1.0 - fr) + dtab[i1] * fr
+    out = np.clip(rgb8.astype(np.float32) + d[..., None], 0.0, 255.0)
     return out.round().astype(np.uint8)
 
 

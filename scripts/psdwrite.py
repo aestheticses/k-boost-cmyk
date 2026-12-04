@@ -4,12 +4,16 @@
 为什么自己写：pytoshop 写出的 PSD Photoshop 打开错色/全黑（通道顺序与合成数据不可控），
 而 PS 脚本方案每次都要启动 Photoshop（批量时慢、易被占用、易崩）。
 
-结构：
-  Header: channels=5, depth=8, mode=4(CMYK)
+结构（v1.3.1 起）：
+  Header: channels=4, depth=8, mode=4(CMYK)   ← 图像数据段只存 4 个颜色通道
   Color Mode Data: 空
   Image Resources: ICC profile（resource 1039）
-  Layer and Mask Info: 1 个普通图层，通道 id = -1(alpha), 0(C), 1(M), 2(Y), 3(K)
-  Image Data: 5 个平面（C,M,Y,K,A）
+  Layer and Mask Info: 1 个普通图层，通道 id 顺序 = 0,1,2,3(C,M,Y,K) + -1(alpha)
+  Image Data: 4 个平面（C,M,Y,K，反相存储；透明只存在于图层通道）
+
+注意：合成图段不含 alpha（header channels=4）。Photoshop / InDesign 解析图层时用图层
+的 -1 通道还原透明；但只读合成图的下游（如本仓库 psdread.read_composite）拿不到 alpha，
+会按不透明处理（需要透明请读图层段）。
 
 压缩：默认 RLE（PackBits）。逐行独立编码，行内自适应：
   - 细节多的行 → 全 literal 快路径（合法 PackBits，几乎不膨胀）
@@ -154,16 +158,21 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
     H, W = alpha8.shape
     assert cmyk8.shape == (H, W, 4), (cmyk8.shape, (H, W, 4))
 
-    chan_ids = [-1, 0, 1, 2, 3]
+    # 通道 ID 顺序必须与 PSD 规范/Photoshop 一致：0,1,2,3 = C,M,Y,K，-1 = alpha 在最后。
+    # 修 v1.3.0 及之前：写成 [-1,0,1,2,3] 会把合成图的 A 当 C、C 当 M……下游（InDesign /
+    # psd-tools / 系统预览）读合成图时颜色全错（实测纯黑读成纯白）。Photoshop 按通道 ID
+    # 解析图层，所以错序在 PS 里看不出来，问题一直隐身。
+    chan_ids = [0, 1, 2, 3, -1]      # 图层通道：0-3 颜色 + -1 透明（PSD 规范顺序）
+    N_COLOR = 4                       # 图像数据段只存 CMYK 4 个通道（透明在图层通道里）
     # 关键：PSD 里 CMYK 通道是**反相存储**的（255 = 0% 墨量）。
     # 不反相 → PS 打开后颜色正好相反（白变黑、青变红）。alpha 不反相。
     inv = 255 - cmyk8
-    planes = [alpha8, inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
+    planes = [inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3], alpha8]
 
     # 每个平面的行编码只算一次：图层通道用「表+数据」，合成图用「全部表+全部数据」
     if compress == 0:
         blocks = [struct.pack('>H', 0) + np.ascontiguousarray(p, np.uint8).tobytes() for p in planes]
-        img = struct.pack('>H', 0) + b''.join(b[2:] for b in blocks)
+        img = struct.pack('>H', 0) + b''.join(b[2:] for b in blocks[:N_COLOR])
     else:
         plane_rows = [[_rle_row(p[y]) for y in range(H)] for p in planes]
         chan_table = [b''.join(struct.pack('>H', len(r)) for r in rows) for rows in plane_rows]
@@ -171,7 +180,7 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
         blocks = [struct.pack('>H', 1) + chan_table[i] + chan_data[i]
                   for i in range(len(planes))]
         # PSD 规范：image data 的 RLE 是「所有行（rows×channels）的字节计数先全部排列，再全部数据」
-        all_rows = [r for rows in plane_rows for r in rows]
+        all_rows = [r for rows in plane_rows[:N_COLOR] for r in rows]
         img = struct.pack('>H', 1)
         img += b''.join(struct.pack('>H', len(r)) for r in all_rows)
         img += b''.join(all_rows)
@@ -200,7 +209,7 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
 
     # 头
     hdr = PSD_SIG + struct.pack('>H', 1) + b'\x00' * 6
-    hdr += struct.pack('>HIIHH', len(chan_ids), H, W, 8, MODE_CMYK)
+    hdr += struct.pack('>HIIHH', N_COLOR, H, W, 8, MODE_CMYK)
     color_mode = struct.pack('>I', 0)
 
     res = b''

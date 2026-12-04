@@ -14,6 +14,9 @@ BAYER8 = np.array([
     [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
     [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]], np.float64)
 
+# 四通道 Bayer 阈值相位（矩阵元素的循环移位量；64 的倍数会退化成同相位）
+BAYER_PHASE = (0, 16, 32, 48)
+
 def _find_data(name):
     """定位随程序分发的数据文件（开发环境 / PyInstaller 打包后都能找到）。
 
@@ -54,6 +57,10 @@ def smoothstep(x):
 class KBooster:
     def __init__(self, lcms, src_icc, dst_icc, cmax_path=None):
         self.lc = lcms
+        # v5.13ac：保留两侧 profile 路径，构建 LUT 时用于写/校验「目标指纹」
+        #（hi 依赖 lo 的黑版，若两份 LUT 来自不同 ICC，K 骨架会错）
+        self.src_icc = src_icc
+        self.dst_icc = dst_icc
         self.h_src = lcms.open(src_icc)
         self.h_dst = lcms.open(dst_icc)
         self.src_cs = lcms.color_space(self.h_src)          # 'RGB' or 'CMYK'
@@ -160,19 +167,24 @@ class KBooster:
         self._cmax_hg = np.arange(NH, dtype=np.float64) * 6.0
         self.cmax_source = 'pointcloud(%.0fs)' % 0.0
 
-    def _cmax_at(self, lab):
-        L = lab[:, 0]
-        a = lab[:, 1]
-        b = lab[:, 2]
-        h = (np.degrees(np.arctan2(b, a)) + 360) % 360
-        li = np.clip((L - self._cmax_Lg[0]) / 2.0, 0, len(self._cmax_Lg) - 1.001)
-        hj = np.clip((h - self._cmax_hg[0]) / 6.0, 0, len(self._cmax_hg) - 1.001)
+    def _cmax_at_h(self, L, h):
+        """Cmax(L,h) 双线性插值（h 已算好，供 LUT 插值复用，省一次 atan2）。"""
+        # v5.13ac：步长从表里取差分，不写死 2.0/6.0——外部 cmax.npz 若是别的网格
+        #（_cmax_path 是公开入口）旧写法会把索引整体算错
+        dL = float(self._cmax_Lg[1] - self._cmax_Lg[0]) if len(self._cmax_Lg) > 1 else 2.0
+        dh = float(self._cmax_hg[1] - self._cmax_hg[0]) if len(self._cmax_hg) > 1 else 6.0
+        li = np.clip((L - self._cmax_Lg[0]) / dL, 0, len(self._cmax_Lg) - 1.001)
+        hj = np.clip((h - self._cmax_hg[0]) / dh, 0, len(self._cmax_hg) - 1.001)
         l0 = np.floor(li).astype(int); l1 = np.minimum(l0 + 1, len(self._cmax_Lg) - 1)
         h0 = np.floor(hj).astype(int); h1 = np.minimum(h0 + 1, len(self._cmax_hg) - 1)
         fl = li - l0; fh = hj - h0
         tab = self._cmax
         return (tab[l0, h0] * (1 - fl) * (1 - fh) + tab[l1, h0] * fl * (1 - fh) +
                 tab[l0, h1] * (1 - fl) * fh + tab[l1, h1] * fl * fh)
+
+    def _cmax_at(self, lab):
+        h = (np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) + 360) % 360
+        return self._cmax_at_h(lab[:, 0], h)
 
     # ---------- 基础变换 ----------
     def _cmyk2lab(self, c):
@@ -202,38 +214,92 @@ class KBooster:
         return np.interp(L, self._L_asc, self._k_of_L)
 
     # ---------- 求解：固定 K，反推 CMY ----------
-    def _solve(self, lab_t, k_t, cmy0, iters=10, jac_every=1):
-        N = len(lab_t)
-        cmy = cmy0.astype(np.float64).copy()
+    def _solve(self, lab_t, k_t, cmy0, iters=10, jac_every=1, per_point=False):
+        """固定 K，Gauss-Newton（带 1e-3 阻尼）反推 CMY。
+
+        per_point=True（v5.13ac，仅 LUT 构建用）：按点早退——残差 |ΔLab|∞<0.05
+        的点冻结、后续迭代与雅可比都不再算它们。原实现用「全体点最大残差」做
+        break 判据，只要有一个点不收敛就 100% 点跑满 iters 轮；实测 LUT 网格上
+        51% 的点 5 轮内收敛、49% 永不收敛，等于白算一半。
+        冻结只发生在重算雅可比的轮次，保证活跃点的迭代轨迹与 per_point=False 完全一致。
+        默认 False 时与旧实现逐位相同（图像分色路径不受影响）。
+        """
+        lab64 = np.asarray(lab_t, np.float64)
+        k64 = np.asarray(k_t, np.float64)
         h = 0.02
         lam = 1e-3
-        J = None
-        for it in range(iters):
-            cmyk = np.concatenate([cmy, k_t[:, None]], 1)
-            cur = self._cmyk2lab(cmyk)
-            f = cur - lab_t
-            if np.max(np.abs(f)) < 0.05:
-                break
-            if J is None or (it % jac_every == 0):
-                J = np.empty((N, 3, 3), np.float64)
+        cmy = cmy0.astype(np.float64).copy()
+        if not per_point:
+            N = len(lab64)
+            f = None
+            J = None
+            for it in range(iters):
+                cmyk = np.concatenate([cmy, k64[:, None]], 1)
+                cur = self._cmyk2lab(cmyk)
+                f = cur - lab64
+                if np.max(np.abs(f)) < 0.05:
+                    break
+                if J is None or (it % jac_every == 0):
+                    J = np.empty((N, 3, 3), np.float64)
+                    for j in range(3):
+                        cp = cmy.copy()
+                        step = np.where(cp[:, j] + h <= 1.0, h, -h)
+                        cp[:, j] += step
+                        J[:, :, j] = (self._cmyk2lab(np.concatenate([cp, k64[:, None]], 1)) - cur) / step[:, None]
+                Jt = J.transpose(0, 2, 1)
+                A = Jt @ J + lam * np.eye(3)[None]
+                b = -np.einsum('nij,nj->ni', Jt, f)
+                try:
+                    dp = np.linalg.solve(A, b[:, :, None])[:, :, 0]
+                except np.linalg.LinAlgError:
+                    break
+                dn = np.linalg.norm(dp, axis=1, keepdims=True)
+                dp *= np.minimum(1.0, 0.10 / np.maximum(dn, 1e-9))
+                cmy = np.clip(cmy + dp, 0, 1)
+        else:
+            sub = np.arange(len(lab64))
+            small_step = np.zeros(len(sub), bool)   # 上一步 Gauss-Newton 步长已可忽略
+            J = None
+            for it in range(iters):
+                if len(sub) == 0:
+                    break
+                cur = self._cmyk2lab(np.concatenate([cmy[sub], k64[sub, None]], 1))
+                f = cur - lab64[sub]
+                if (it % jac_every) == 0:
+                    # 只在重算雅可比的轮次收缩活跃集，J 的行始终与 sub 对齐。
+                    # 冻结条件（保守）：残差 |ΔLab|∞ < 0.05（真收敛）或上一步步长
+                    # < 1e-3（数值上已不动）。曾试过更激进的「残差不再下降就冻结」，
+                    # 能到 2.4x 但个别点 de 变动达 7（过冲震荡点），超出「不改变
+                    # 默认分色结果」的约束，故不用。
+                    conv = (np.max(np.abs(f), axis=1) < 0.05) | small_step
+                    if conv.any():
+                        sub = sub[~conv]
+                        if len(sub) == 0:
+                            break
+                        cur = self._cmyk2lab(np.concatenate([cmy[sub], k64[sub, None]], 1))
+                        f = cur - lab64[sub]
+                        small_step = small_step[~conv]
+                m = len(sub)
+                J = np.empty((m, 3, 3), np.float64)
                 for j in range(3):
-                    cp = cmy.copy()
+                    cp = cmy[sub].copy()
                     step = np.where(cp[:, j] + h <= 1.0, h, -h)
                     cp[:, j] += step
-                    J[:, :, j] = (self._cmyk2lab(np.concatenate([cp, k_t[:, None]], 1)) - cur) / step[:, None]
-            Jt = J.transpose(0, 2, 1)
-            A = Jt @ J + lam * np.eye(3)[None]
-            b = -np.einsum('nij,nj->ni', Jt, f)
-            try:
-                dp = np.linalg.solve(A, b[:, :, None])[:, :, 0]
-            except np.linalg.LinAlgError:
-                break
-            dn = np.linalg.norm(dp, axis=1, keepdims=True)
-            dp *= np.minimum(1.0, 0.10 / np.maximum(dn, 1e-9))
-            cmy = np.clip(cmy + dp, 0, 1)
-        cmyk = np.concatenate([cmy, k_t[:, None]], 1)
+                    J[:, :, j] = (self._cmyk2lab(np.concatenate([cp, k64[sub, None]], 1)) - cur) / step[:, None]
+                Jt = J.transpose(0, 2, 1)
+                A = Jt @ J + lam * np.eye(3)[None]
+                b = -np.einsum('nij,nj->ni', Jt, f)
+                try:
+                    dp = np.linalg.solve(A, b[:, :, None])[:, :, 0]
+                except np.linalg.LinAlgError:
+                    break
+                dn = np.linalg.norm(dp, axis=1, keepdims=True)
+                dp *= np.minimum(1.0, 0.10 / np.maximum(dn, 1e-9))
+                cmy[sub] = np.clip(cmy[sub] + dp, 0, 1)
+                small_step = np.max(np.abs(dp), axis=1) < 1e-3
+        cmyk = np.concatenate([cmy, k64[:, None]], 1)
         lab_fin = self._cmyk2lab(cmyk)
-        de = np.linalg.norm(lab_fin - lab_t, axis=1)
+        de = np.linalg.norm(lab_fin - lab64, axis=1)
         return cmy, de
 
     @staticmethod
@@ -357,12 +423,18 @@ class KBooster:
 
     @staticmethod
     def quantize_dither(cmyk01, H, W):
-        """先加 Bayer 抖动（16 位域，±0.5 个 8bit 码值），再降采样到 8 位。"""
+        """先加 Bayer 抖动（16 位域，±0.5 个 8bit 码值），再降采样到 8 位。
+
+        v5.13ac：四个通道用**不同相位**的 Bayer 阈值（各自是原矩阵的循环移位）。
+        旧实现四通道共用同一阈值 → 每个像素上 C/M/Y/K 同时进或同时退，抖动只抖动
+        明度、不在通道间打散；同值时四通道 8bit 输出完全一致（实测）。移位不改变
+        每个通道的阈值分布（0..63 的一个排列），所以各通道仍然无偏。
+        """
         tile = np.tile(BAYER8, (H // 8 + 1, W // 8 + 1))[:H, :W]
-        frac = (tile + 0.5) / 64.0
         v16 = np.clip(cmyk01, 0.0, 1.0) * 65535.0
         out = np.empty((H, W, 4), np.uint8)
         for ch in range(4):
+            frac = ((tile + BAYER_PHASE[ch]) % 64 + 0.5) / 64.0
             d16 = v16[:, ch].reshape(H, W) + frac * 257.0
             out[..., ch] = np.clip(np.floor(d16 / 257.0), 0, 255).astype(np.uint8)
         return out
