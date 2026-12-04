@@ -83,12 +83,12 @@ class Section(tk.Frame):
     def __init__(self, master, title, **kw):
         super().__init__(master, bg=BG, **kw)
         head = tk.Frame(self, bg=BG)
-        head.pack(fill='x', pady=(3, 1))
+        head.pack(fill='x', pady=(2, 0))
         tk.Label(head, text=title, font=F_H, bg=BG, fg=TXT).pack(side='left')
         self.head = head
         tk.Frame(self, bg=LINE, height=1).pack(fill='x')
         self.body = tk.Frame(self, bg=CARD)
-        self.body.pack(fill='both', expand=True, pady=(0, 2))
+        self.body.pack(fill='both', expand=True, pady=(0, 1))
 
 
 def _fmt(meta, val):
@@ -116,31 +116,31 @@ class App:
         root.configure(bg=BG)
         screen_h = root.winfo_screenheight()
         normal_h = min(900, max(620, screen_h - 120))
-        root.geometry('980x%d' % normal_h)
-        root.minsize(960, min(760, max(560, screen_h - 160)))
+        root.geometry('1180x%d' % normal_h)
+        root.minsize(1100, min(760, max(560, screen_h - 160)))
 
         self._top()
         main = tk.Frame(root, bg=BG)
         main.pack(fill='both', expand=True, padx=8, pady=4)
-        main.grid_columnconfigure(0, weight=5)
-        main.grid_columnconfigure(1, weight=3)
-        main.grid_columnconfigure(2, weight=0)   # ⑥ 高级设置栏（收起=竖条，展开=固定宽）
+        main.grid_columnconfigure(0, weight=4)   # ① 输入 + ② 目标 ICC
+        main.grid_columnconfigure(1, weight=3)   # ③ 主要设置 + ⑤ 说明
+        main.grid_columnconfigure(2, weight=3)   # ④ 输出 + ⑥ 高级设置
         main.grid_rowconfigure(0, weight=1)
 
-        left = tk.Frame(main, bg=BG)
-        left.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
-        right = tk.Frame(main, bg=BG)
-        right.grid(row=0, column=1, sticky='nsew')
-        adv_col = tk.Frame(main, bg=BG)
-        adv_col.grid(row=0, column=2, sticky='ns', padx=(6, 0))
+        col_in = tk.Frame(main, bg=BG)
+        col_in.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
+        col_main = tk.Frame(main, bg=BG)
+        col_main.grid(row=0, column=1, sticky='nsew', padx=(0, 6))
+        col_out = tk.Frame(main, bg=BG)
+        col_out.grid(row=0, column=2, sticky='nsew')
 
-        self._sec_input(left)
-        self._sec_target(left)
-        self._sec_main(left)
-        self._sec_output(right)
-        self._sec_tips(right)
+        self._sec_input(col_in)
+        self._sec_target(col_in)
+        self._sec_main(col_main)
+        self._sec_tips(col_main)
+        self._sec_output(col_out)
+        self._sec_adv(col_out)
         self._bottom()
-        self._sec_adv(adv_col)
 
         self._detect_lut()
         self._q = queue.Queue()
@@ -171,23 +171,26 @@ class App:
     # ---------------- ① 输入 ----------------
     def _sec_input(self, parent):
         s = Section(parent, '① 输入')
-        s.pack(fill='x')
+        s.pack(fill='both', expand=True)
         box = tk.Frame(s.body, bg='#ffffff', highlightbackground=LINE, highlightthickness=1)
-        box.pack(fill='x', padx=8, pady=ROW_PY + 1)
-        # 4 行高的投放框（提示文字就在框里）
-        self.in_text = tk.Text(box, height=4, font=F_N, bg='#ffffff', fg=TXT,
-                               relief='flat', bd=0, wrap='word', padx=8, pady=6,
-                               cursor='arrow', takefocus=0)
-        self.in_text.pack(side='left', fill='both', expand=True)
+        box.pack(fill='both', expand=True, padx=8, pady=(ROW_PY + 1, 4))
+        # 文件列表：Listbox + 滚动条（只读、可滚动；文件多了也不会超出框）
+        self.file_list = tk.Listbox(box, font=F_N, bg='#ffffff', fg=TXT, relief='flat', bd=0,
+                                    highlightthickness=0, activestyle='none',
+                                    selectmode='browse', exportselection=False, height=10)
+        self.file_list.pack(side='left', fill='both', expand=True, padx=(6, 0), pady=4)
+        sb = tk.Scrollbar(box, orient='vertical', command=self.file_list.yview)
+        sb.pack(side='right', fill='y', padx=(0, 4), pady=4)
+        self.file_list.configure(yscrollcommand=sb.set)
         btns = tk.Frame(box, bg='#ffffff')
-        btns.pack(side='right', fill='y', padx=(0, 8), pady=8)
+        btns.pack(side='right', fill='y', padx=(0, 6), pady=8)
         tk.Button(btns, text='浏览…', font=F_S, relief='flat', bg='#eef1f5', cursor='hand2',
                   padx=8, pady=2, command=self.pick_files).pack(fill='x', pady=(0, 5))
         tk.Button(btns, text='清空', font=F_S, relief='flat', bg='#eef1f5', cursor='hand2',
                   padx=8, pady=2, command=self.clear_files).pack(fill='x')
         self._show_files([])
         if HAS_DND:
-            for w in (box, self.in_text):
+            for w in (box, self.file_list):
                 try:
                     w.drop_target_register(DND_FILES)
                     w.dnd_bind('<<Drop>>', self.on_drop)
@@ -195,36 +198,43 @@ class App:
                     pass
 
     def _show_files(self, files):
-        """框内显示：空 → 拖放提示（灰）；有 → 文件列表（最多 3 个 + 省略）。"""
+        """清空列表后重填：空 → 灰色提示；有 → 每行一个文件名（滚动查看）。"""
+        lb = self.file_list
+        lb.delete(0, 'end')
         if not files:
-            txt = ('把文件或文件夹拖到这里\n'
-                   '支持 JPG / TIF / PSD / PNG，也可点右侧「浏览…」选择')
-            fg = MUTED
-        else:
-            names = [os.path.basename(f) for f in files]
-            lines = ['已载入 %d 个文件：' % len(names)] + names[:3]
-            if len(names) > 3:
-                lines.append('… 还有 %d 个' % (len(names) - 3))
-            txt = '\n'.join(lines)
-            fg = TXT
-        self.in_text.configure(state='normal', fg=fg)
-        self.in_text.delete('1.0', 'end')
-        self.in_text.insert('1.0', txt)
-        self.in_text.configure(state='disabled')
+            lb.insert('end', '把文件或文件夹拖到这里（可多次拖入，会累加）')
+            lb.insert('end', '支持 JPG / TIF / PSD / PNG，也可点右侧「浏览…」')
+            lb.itemconfig(0, fg=MUTED)
+            lb.itemconfig(1, fg=MUTED)
+            return
+        lb.configure(fg=TXT)
+        for f in files:
+            lb.insert('end', os.path.basename(f))
+
+    def _add_files(self, paths):
+        """追加文件（去重，按绝对路径）；多次拖入/浏览不会清掉上一批。"""
+        new = core.collect_files(list(paths))
+        if not new:
+            return
+        seen = {os.path.normcase(os.path.abspath(f)) for f in self.files}
+        for f in new:
+            k = os.path.normcase(os.path.abspath(f))
+            if k not in seen:
+                self.files.append(f)
+                seen.add(k)
+        self._show_files(self.files)
 
     def on_drop(self, event):
         raw = self.root.tk.splitlist(event.data)
-        self.files = core.collect_files(list(raw))
-        self._show_files(self.files)
+        self._add_files(raw)
 
     def pick_files(self):
         from tkinter import filedialog
         paths = filedialog.askopenfilenames(
-            title='选择图片（可多选）',
+            title='选择图片（可多选；再次选择会累加，不覆盖）',
             filetypes=[('图片', '*.jpg *.jpeg *.png *.tif *.tiff *.psd'), ('全部', '*.*')])
         if paths:
-            self.files = core.collect_files(list(paths))
-            self._show_files(self.files)
+            self._add_files(paths)
 
     def clear_files(self):
         self.files = []
@@ -233,7 +243,7 @@ class App:
     # ---------------- ② 目标 ICC 与 LUT ----------------
     def _sec_target(self, parent):
         s = Section(parent, '② 目标 ICC 与 LUT')
-        s.pack(fill='x', pady=(5, 0))
+        s.pack(fill='x', pady=(3, 0))
         r = tk.Frame(s.body, bg=CARD)
         r.pack(fill='x', padx=8, pady=ROW_PY)
         self.icc_entry = tk.Entry(r, font=F_N, relief='solid', bd=1)
@@ -333,7 +343,7 @@ class App:
         sub_len = 50 if compact else 70        # 双滑块每条长度
         ent_w = 5 if compact else 6            # 数值输入框宽
         row = tk.Frame(parent, bg=CARD)
-        row.pack(fill='x', padx=8, pady=ROW_PY)
+        row.pack(fill='x', padx=8, pady=0)
         w = meta.get('gui', {}).get('widget', 'slider')
         if w == 'check':
             var = tk.BooleanVar(value=getattr(cfg, key))
@@ -479,48 +489,28 @@ class App:
 
     def _sec_main(self, parent):
         s = Section(parent, '③ 主要设置')
-        s.pack(fill='both', expand=True, pady=(5, 0))
+        s.pack(fill='both', expand=True, pady=(3, 0))
         tk.Label(s.body, text='构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）在「构建 LUT」时按面板值生效',
-                 font=F_S, bg=CARD, fg=MUTED, anchor='w', wraplength=520,
-                 justify='left').pack(fill='x', padx=9, pady=(3, 1))
+                 font=F_S, bg=CARD, fg=MUTED, anchor='w', wraplength=420,
+                 justify='left').pack(fill='x', padx=9, pady=(2, 0))
         for k in [k for k, m in config.PARAM_META.items() if m['group'] == 'main']:
             self._ctrl(s.body, k)
 
-    # ⑥ 高级设置：右侧独立一栏。收起时是一根竖条；展开时窗口向右扩展（宽度 + ADV_W）。
-    ADV_W = 360          # 展开时的栏宽
-    ADV_STRIP_W = 30     # 收起时的竖条宽
-
+    # ⑥ 高级设置：放在第三栏「输出」下方，折叠面板（展开/收起不改变窗口尺寸）
     def _sec_adv(self, parent):
-        root = self.root
-        base_w = 980
-
-        def expand_width():
-            return min(root.winfo_screenwidth() - 80, base_w + self.ADV_W)
-
-        # —— 收起态：一根竖条（竖排文字）——
-        strip = tk.Frame(parent, bg=CARD, width=self.ADV_STRIP_W)
-        strip.pack_propagate(False)
-        self._adv_strip = strip
-        tk.Button(strip, text='高\n级\n设\n置', font=F_S, relief='flat', bg=CARD, fg=ACC,
-                  cursor='hand2', width=2, padx=0, pady=0, command=lambda: toggle()
-                  ).pack(fill='both', expand=True)
-
-        # —— 展开态：整栏 ——
-        panel = tk.Frame(parent, bg=BG, width=self.ADV_W)
+        box = Section(parent, '⑥ 高级设置')
+        box.pack(fill='x', pady=(4, 0))
+        body = box.body
+        body.pack_forget()
+        self._adv_body = body
 
         def toggle():
-            if panel.winfo_ismapped():
-                panel.pack_forget()
-                strip.pack(fill='y', expand=True)
-                root.geometry('%dx%d' % (base_w, root.winfo_height()))
+            if body.winfo_ismapped():
+                body.pack_forget()
+                self._adv_btn.configure(text='展开 ▾')
             else:
-                strip.pack_forget()
-                panel.pack(fill='both', expand=True)
-                root.geometry('%dx%d' % (expand_width(), root.winfo_height()))
-
-        box = Section(panel, '⑥ 高级设置')
-        box.pack(fill='both', expand=True)
-        self._adv_panel = panel
+                body.pack(fill='x')
+                self._adv_btn.configure(text='收起 ▴')
 
         def reset():
             cfg.reset_to_default()
@@ -530,18 +520,17 @@ class App:
                 '所有参数已恢复为默认值并刷新界面。\n\n'
                 '注意：构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）恢复默认后需重新构建 LUT；\n'
                 'K 上限 / TAC 上限请在「构建 LUT」对话框里设置。')
-        tk.Button(box.head, text='收起 ▶', font=F_S, relief='flat', bg=BG, fg=ACC,
-                  cursor='hand2', command=lambda: toggle()).pack(side='right')
         tk.Button(box.head, text='恢复默认', font=F_S, relief='flat', bg=BG, fg=MUTED,
                   cursor='hand2', command=reset).pack(side='right', padx=(0, 6))
-        tk.Label(box.body, text='构建期参数在「构建 LUT」时按面板值生效',
-                 font=F_S, bg=CARD, fg=MUTED, anchor='w', wraplength=self.ADV_W - 30,
-                 justify='left').pack(fill='x', padx=8, pady=(3, 1))
+        self._adv_btn = tk.Button(box.head, text='展开 ▾', font=F_S, relief='flat', bg=BG,
+                                  fg=ACC, cursor='hand2', command=toggle)
+        self._adv_btn.pack(side='right')
+        tk.Label(body, text='构建期参数在「构建 LUT」时按面板值生效',
+                 font=F_S, bg=CARD, fg=MUTED, anchor='w', wraplength=320,
+                 justify='left').pack(fill='x', padx=8, pady=(2, 0))
         keys = [k for k, m in config.PARAM_META.items() if m['group'] == 'advanced']
         for k in keys:
-            self._ctrl(box.body, k, compact=True)
-
-        strip.pack(fill='y', expand=True)      # 默认收起
+            self._ctrl(body, k, compact=True)
 
     # ---------------- ④ 输出 / ⑤ 说明 ----------------
     def _sec_output(self, parent):
@@ -574,7 +563,7 @@ class App:
 
     def _sec_tips(self, parent):
         s = Section(parent, '⑤ 说明')
-        s.pack(fill='both', expand=True, pady=(5, 0))
+        s.pack(fill='both', expand=True, pady=(3, 0))
         tips = [
             '· 程序不自带 ICC/LUT：先选目标 profile 构建一次 LUT，之后可复用。',
             '· LUT 构建约 12 分钟（lo 8 分钟 + hi 4 分钟）。',
@@ -720,6 +709,20 @@ class App:
         self.prog.configure(mode='indeterminate')
         self.prog.start(12)
         self.log('开始构建 LUT：TAC %.0f%% / K %.0f%% → %s' % (tac, kmax, out_dir))
+        # 状态栏计时 + 阶段提示（构建是长任务，用户需要看到它在动）
+        _t0 = time.time()
+        try:
+            import build_lut as _bl
+            _bl._stage('gui build_async enter out=%s' % out_dir)
+        except Exception:
+            pass
+
+        def _tick():
+            if not self.building:
+                return
+            self.status.configure(text='构建 LUT 中… %d s（阶段日志见下方）' % (time.time() - _t0))
+            self.root.after(1000, _tick)
+        self.root.after(1000, _tick)
 
         def work():
             import io
@@ -734,12 +737,18 @@ class App:
                     return len(s)
 
             try:
+                build_lut._stage('gui worker enter')
                 with contextlib.redirect_stdout(_W()):
                     build_lut.build(icc_path, out_dir, 'both',
                                     verbose=True, tac=tac, kmax=kmax,
                                     cfg=copy.deepcopy(cfg))
+                build_lut._stage('gui worker done')
                 self.ui(lambda: self._build_done(out_dir, None))
             except Exception as e:
+                try:
+                    build_lut._stage('gui worker ERROR %r' % (e,))
+                except Exception:
+                    pass
                 self.ui(lambda: self._build_done(out_dir, e))
         threading.Thread(target=work, daemon=True).start()
 

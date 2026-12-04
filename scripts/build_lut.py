@@ -22,12 +22,28 @@ import json
 import time
 import argparse
 import hashlib
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
 import numpy as np
+
+
+def _stage(msg):
+    """构建阶段日志 → %TEMP%/kboost_build_stage.log（GUI 构建卡住时用它定位）。
+
+    直接写文件 + fsync，不经过 print/日志框，保证 worker 线程卡在何处在事后可查。
+    """
+    try:
+        p = os.path.join(tempfile.gettempdir(), 'kboost_build_stage.log')
+        with open(p, 'a', encoding='utf-8') as fh:
+            fh.write('%s pid=%d %s\n' % (time.strftime('%H:%M:%S'), os.getpid(), msg))
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        pass
 
 
 def _md5(path):
@@ -85,6 +101,7 @@ def _params_snapshot(cfg=None):
 
 
 def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cfg=None):
+    _stage('build start icc=%s out=%s' % (icc_path, out_dir))
     import icc_tools
     ok, msgs = icc_tools.validate(icc_path)
     for m in msgs:
@@ -92,9 +109,11 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
     if not ok:
         raise SystemExit('ICC 校验失败')
 
+    _stage('icc validated')
     info = icc_tools.describe(icc_path)
     out = os.path.abspath(out_dir)
     os.makedirs(out, exist_ok=True)
+    _stage('out dir ready: %s' % out)
     cmax_path = os.path.join(out, 'cmax.npz')
     lo_path = os.path.join(out, 'lut_cyl_lo.npz')
     hi_path = os.path.join(out, 'lut_cyl_hi.npz')
@@ -120,10 +139,13 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
     from lcms16 import LCMS
     from kboost import KBooster, SRGB_PATH
     lc = LCMS()
+    _stage('lcms ready')
 
     t_all = time.time()
     t = time.time()
+    _stage('KBooster init start')
     kb = KBooster(lc, SRGB_PATH, icc_path, cmax_path=cmax_path)
+    _stage('KBooster ready')
     src = kb.cmax_source or '?'
     print('[1/3] Cmax 表: %s   (%.1fs)' % (src, time.time() - t), flush=True)
     if not os.path.isfile(cmax_path):
@@ -138,9 +160,11 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
     if which in ('lo', 'both'):
         t = time.time()
         print('[2/3] 构建 lo LUT（强增黑）…', flush=True)
+        _stage('lo build start')
         lut_cyl.build_cyl('lo', kb=kb, out_path=lo_path, verbose=verbose,
                           tac_base=tac_base / 100.0, tac_top=tac / 100.0,
                           k_max=kmax / 100.0, cfg=cfg)
+        _stage('lo build done')
         times['lo_s'] = round(time.time() - t, 1)
         print('      完成 %.1f 分钟 → %s' % (times['lo_s'] / 60.0, lo_path), flush=True)
     else:
@@ -150,9 +174,11 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
     if which in ('hi', 'both'):
         t = time.time()
         print('[3/3] 构建 hi LUT（彩度优先，读 lo 的 K）…', flush=True)
+        _stage('hi build start')
         lut_cyl.build_cyl('hi', kb=kb, out_path=hi_path, lo_path=lo_path, verbose=verbose,
                           tac_base=tac_base / 100.0, tac_top=tac / 100.0,
                           k_max=kmax / 100.0, cfg=cfg)
+        _stage('hi build done')
         times['hi_s'] = round(time.time() - t, 1)
         print('      完成 %.1f 分钟 → %s' % (times['hi_s'] / 60.0, hi_path), flush=True)
 
@@ -183,6 +209,7 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
         json.dump(meta, fh, ensure_ascii=False, indent=2)
     print('=' * 68, flush=True)
     print('全部完成，总耗时 %.1f 分钟。meta.json 已写。' % (total / 60.0), flush=True)
+    _stage('build all done %.1fs' % total)
     return meta
 
 
