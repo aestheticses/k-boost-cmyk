@@ -138,12 +138,14 @@ Full details (where to find profiles, build times, when a rebuild is required): 
 
 Japan Color 2001 Coated、标准流程（噪点 + 抖动 + 台阶软化全开）：
 
-| 样本 sample | ΔE 均值 mean | 路线 route |
+Japan Color 2001 Coated, standard flow (noise + dither + step softening all on):
+
+| 样本 ｜ Sample | ΔE 均值 ｜ mean | 路线 ｜ Route |
 |---|---|---|
-| 1.jpg（高饱和 high chroma） | 3.71 | hi |
-| 3.jpg（高饱和 high chroma） | 4.26 | hi |
-| 18_key-west.jpg（低饱和 low chroma） | 0.25 | lo |
-| 11_plumes.jpg（低饱和 low chroma） | 0.24 | lo |
+| 高饱和样本 A（彩色场景） ｜ high-chroma A | 3.71 | hi |
+| 高饱和样本 B（彩色场景） ｜ high-chroma B | 4.26 | hi |
+| 低饱和样本 A（灰白背景） ｜ low-chroma A | 0.25 | lo |
+| 低饱和样本 B（灰白背景） ｜ low-chroma B | 0.24 | lo |
 
 同一份 ICC 构建两次结果**逐位一致（md5 相同）**；换用美国油墨 profile（US Web Coated SWOP v2）构建结果同样健康（无 NaN、K 行间差 p99 ≈ 0.028、TAC 封顶、边界正确）——跨印刷条件的 ΔE 变大是必然的。
 
