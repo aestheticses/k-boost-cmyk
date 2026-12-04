@@ -20,6 +20,9 @@
     python -c "import lut_cyl; lut_cyl.build_cyl('hi')"   # hi 依赖 lo LUT
 """
 import os
+import hashlib
+import json
+import threading
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,10 +35,22 @@ N_C_IN, N_C_OUT = 60, 5       # C 轴：0~1.0 用 60 档，1.0~1.2 用 5 档
 C_Q = 1.3                     # C_rel 幂刻度指数
 C_MAX_OUT = 1.2               # C_rel 上限（超色域兜底带）
 
+# ---- K 搜索参数（v5.13ac：lo 全扫 94 档 → 粗扫 0.05 + 局部细扫 0.01）----
+# 配置扫描（30k 网格点，对旧 94 档全扫）：0.10+±5 → 91.4% 一致率（不过线）；
+# 0.05+±5 → 99.99% 一致率、2.26x 提速（选用）；0.10+±10 → 100%、2.13x。
+LO_SCAN_COARSE = 0.05         # lo 粗扫步长（占 [0, cap] 的比例，21 档）
+LO_SCAN_FINE = 0.01           # lo 细扫步长（与旧全扫同级距，局部窗口内 11 档）
+LO_FINE_PER_SIDE = 5          # 细扫窗口 = 粗档中心 ±5 个细档（±0.05）
+HI_CLIMB_ITERS = 12           # hi 爬山最大迭代（每迭代 = 一次 _eval）
+HI_CLIMB_STEP = 0.010         # hi 爬山初始步长（× K_lo）
+
 # ---- 色域外保护带 / 平滑（构建用）----
 SMOOTH_LO = dict(K=(2, 2.4), CMY=(1, 1.0))          # lo: 5³σ2.4 / 3³σ1.0（v5.13ab 加强）
-SMOOTH_HI = dict(K1=(6, 3.6), CMY1=(3, 2.2),        # hi 四步（v5.13e：全部大幅加强，含 CMY极轻微）
-                 K2=(6, 3.6), CMY2=(2, 0.8))        # K超强 → CMY中等 → K轻微 → CMY极轻微
+SMOOTH_HI = dict(K1=(6, 3.6), CMY1=(3, 2.2))        # hi 两步（v5.13q 起 K2/CMY2 已不再执行）
+
+# LUT 插值的进程级并发闸：外层 core.process_files_parallel 已按文件开线程池，
+# 内层再按图开 8 线程会超订；把「同时做 numpy 插值的 range 数」限制到 CPU 核数。
+_XFORM_SEM = threading.Semaphore(max(2, os.cpu_count() or 8))
 
 
 def grid_axes(nL=N_L, nH=N_H, kb=None):
@@ -69,8 +84,10 @@ def _grid_lab(Lg, Cg, hg, kb):
     rad = CC * cmax
     lab = np.empty((nL, nC, nH, 3))
     lab[..., 0] = LL
-    lab[..., 1] = rad * np.cos(np.deg2rad(HH_))
-    lab[..., 2] = rad * np.sin(np.deg2rad(HH_))
+    # v5.13ac：+0.0 把 -0.0 归一成 +0.0。C_rel=0 平面 rad 恒 0，旧实现乘法会产生
+    # 带符号零，build_cyl 里 arctan2(-0.0,-0.0) 得 ±180° → 中性轴按色相分出两组不同解。
+    lab[..., 1] = rad * np.cos(np.deg2rad(HH_)) + 0.0
+    lab[..., 2] = rad * np.sin(np.deg2rad(HH_)) + 0.0
     return lab
 
 
@@ -96,21 +113,120 @@ def _blur3d(a, kern):
     return _blur_axis(_blur_axis(_blur_axis(a, kern, 0, False), kern, 1, False), kern, 2, True)
 
 
-def _solve_k_for_cmy(kb, lab, cmy, k_lo, k_hi, iters=8):
-    """固定 CMY，黄金分割求 ΔE 最小的 K（hi 四步平滑的第 ④ 步）"""
+def _icc_fp(kb, tac_base, tac_top, k_max):
+    """目标指纹：同一份 lo/hi 必须来自同一 ICC/同一油墨上限，供 build_cyl 校验。
+
+    v5.13ac：hi 读 lo 的 K 当骨架，旧实现只查文件存在——换 ICC 后拿错 K 骨架会
+    静默产出错误 hi。指纹随 LUT 存进 npz 的 `fp` 键，旧 LUT 没有该键则只告警。
+    """
+    fp = dict(tac_base=round(float(tac_base), 6), tac_top=round(float(tac_top), 6),
+              k_max=round(float(k_max), 6),
+              grid=[int(nL_) for nL_ in (N_L, N_C_IN, N_C_OUT, N_H)], c_q=C_Q,
+              c_max_out=C_MAX_OUT,
+              smooth_lo={k: list(v) for k, v in SMOOTH_LO.items()},
+              smooth_hi={k: list(v) for k, v in SMOOTH_HI.items()})
+    p = getattr(kb, 'dst_icc', None)
+    if p and os.path.isfile(p):
+        h = hashlib.md5()
+        with open(p, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                h.update(chunk)
+        fp['icc_md5'] = h.hexdigest()
+        fp['icc_name'] = os.path.basename(p)
+    return fp
+
+
+def _check_lo_fp(lo, fp_now, verbose):
+    """hi 构建前校验 lo LUT 的目标指纹；旧版 LUT（无 fp 键）只告警不阻断。"""
+    fp_lo = getattr(lo, 'fingerprint', None)
+    if not fp_lo:
+        if verbose:
+            print('  [警告] lo LUT 无目标指纹（旧版构建），跳过 ICC/TAC 一致性校验', flush=True)
+        return
+    problems = []
+    for key, label in (('icc_md5', '目标 ICC'), ('tac_top', 'TAC 上限'), ('k_max', 'K 上限')):
+        a, b = fp_lo.get(key), fp_now.get(key)
+        if a is not None and b is not None and a != b:
+            problems.append('%s: lo=%r 当前=%r' % (label, a, b))
+    if problems:
+        raise SystemExit('hi 构建中止：lo LUT 与当前目标不一致，请先用当前目标重建 lo LUT：\n  '
+                         + '\n  '.join(problems))
+    if verbose:
+        print('  lo LUT 指纹校验通过（icc %s…）' % str(fp_lo.get('icc_md5', ''))[:8], flush=True)
+
+
+def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None):
+    """lo 路径 K 搜索（v5.13ac）：粗扫 0.05 + 局部细扫 0.01。
+
+    旧实现对每点按 1%（94 档）全扫 [0, cap]，取「de≤DE_TOL 中 TAC 最小」→ 476 s。
+    实测（30k 网格点）de≤tol 的可行 K 集合 100% 是单区间，但 min-TAC 只有 92.4%
+    落在可行上界（7.7% 在更低 K）→ 纯二分一致率 92.4%，达不到 99.5% 目标，
+    故采用任务书第二方案：粗扫定位 TAC/de 最低的粗档，再在该档
+    ±LO_FINE_PER_SIDE 个旧 1% 细档内细扫；最终选择只用细档（与旧网格同点）。
+    一致性实测：30k 点对旧全扫 |ΔK|<0.01 占 99.99%，has_ok 一致 100%。
+
+    返回 (k_t, cmy, has_ok)。
+    """
+    import time as _t
     import lut_cmyk as L
-    a = np.clip(k_lo, 0.0, L.K_MAX).copy()
-    b = np.clip(k_hi, 0.0, L.K_MAX).copy()
-    phi = 0.6180339887
-    for _ in range(iters):
-        m1 = b - phi * (b - a)
-        m2 = a + phi * (b - a)
-        d1 = np.linalg.norm(kb._cmyk2lab(np.concatenate([cmy, m1[:, None]], 1)) - lab, axis=1)
-        d2 = np.linalg.norm(kb._cmyk2lab(np.concatenate([cmy, m2[:, None]], 1)) - lab, axis=1)
-        left = d1 < d2
-        b = np.where(left, m2, b)
-        a = np.where(left, a, m1)
-    return 0.5 * (a + b)
+    Np = len(lab)
+    t0 = _t.time() if t0 is None else t0
+    w_range = np.maximum(hi_k - lo_k, 1e-9)
+    n1 = np.maximum(np.floor(w_range / LO_SCAN_FINE).astype(np.int64), 1)   # 细步数
+    n_coarse = int(round(1.0 / LO_SCAN_COARSE)) + 1
+    coarse_fracs = np.linspace(0.0, 1.0, n_coarse)
+    coarse_center = np.zeros(Np, np.int64)
+    coarse_tac = np.full(Np, np.inf)
+    coarse_de = np.full(Np, np.inf)
+    coarse_has = np.zeros(Np, bool)
+    for ci, cf in enumerate(coarse_fracs):
+        k_c = lo_k + cf * w_range
+        cmy_c, de_c = kb._solve(lab, k_c, c0[:, :3], iters=10,
+                                jac_every=2, per_point=True)
+        tac_c = cmy_c.sum(1) + k_c
+        idx_c = np.round(cf * n1).astype(np.int64)
+        ok_c = de_c <= L.DE_TOL
+        better_ok = ok_c & (tac_c < coarse_tac)
+        if better_ok.any():
+            coarse_tac[better_ok] = tac_c[better_ok]
+            coarse_has[better_ok] = True
+            coarse_center[better_ok] = idx_c[better_ok]
+        better_de = (~coarse_has) & (de_c < coarse_de)
+        if better_de.any():
+            coarse_de[better_de] = de_c[better_de]
+            coarse_center[better_de] = idx_c[better_de]
+        if verbose:
+            print('  lo 粗扫 %d/%d  %.0fs' % (ci + 1, n_coarse, _t.time() - t0), flush=True)
+    best_ok_tac = np.full(Np, np.inf)
+    best_ok_k = np.zeros(Np)
+    best_ok_cmy = np.zeros((Np, 3))
+    best_any_de = np.full(Np, np.inf)
+    best_any_k = np.zeros(Np)
+    best_any_cmy = np.zeros((Np, 3))
+    n_fine = 2 * LO_FINE_PER_SIDE + 1
+    for fi, off in enumerate(range(-LO_FINE_PER_SIDE, LO_FINE_PER_SIDE + 1)):
+        j = np.clip(coarse_center + off, 0, n1)
+        k_t_i = lo_k + (j / n1) * w_range
+        cmy_i, de_i = kb._solve(lab, k_t_i, c0[:, :3], iters=10,
+                                jac_every=2, per_point=True)
+        tac_i = cmy_i.sum(1) + k_t_i
+        m = de_i < best_any_de
+        if m.any():
+            best_any_de[m] = de_i[m]; best_any_k[m] = k_t_i[m]; best_any_cmy[m] = cmy_i[m]
+        ok = de_i <= L.DE_TOL
+        better = ok & (tac_i < best_ok_tac)
+        if better.any():
+            best_ok_tac[better] = tac_i[better]; best_ok_k[better] = k_t_i[better]
+            best_ok_cmy[better] = cmy_i[better]
+        if verbose:
+            print('  lo 细扫 %d/%d  %.0fs' % (fi + 1, n_fine, _t.time() - t0), flush=True)
+    has_ok = np.isfinite(best_ok_tac)
+    k_t = np.where(has_ok, best_ok_k, best_any_k)
+    cmy = np.where(has_ok[:, None], best_ok_cmy, best_any_cmy)
+    if verbose:
+        print('  lo 求到解 %d (%.1f%%)  %.0fs' % (int(has_ok.sum()), 100 * has_ok.mean(),
+                                            _t.time() - t0), flush=True)
+    return k_t, cmy, has_ok
 
 
 def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, lo_path=None,
@@ -149,56 +265,45 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     k0 = c0[:, 3]
 
     # （v5.13h：求解目标回到原 Lab；超色域改由「第⑤步的 Δh 约束 + 第⑥步兜底」处理）
-    h_all = np.arctan2(lab[:, 2], lab[:, 1])
+    # v5.13ac：h 直接用网格值 hg[k]，不再从 (a,b) 反算 arctan2——
+    #   C_rel=0 平面 a=b=0 时 arctan2(0,0) 的色相无定义（旧实现靠 ±0.0 分出 0/±180
+    #   两组），14400 个本应相同的节点会存成 120 组解。这里 C*=0 统一取 h=0，
+    #   C*>0 取网格 hg[k]（顺便去掉一次 atan2 的舍入误差）。
+    _h_grid = np.tile(np.deg2rad(hg), nL2 * nC)
+    h_all = np.where(Cstar > 0, _h_grid, 0.0)
 
     t0 = __import__('time').time()
     is_hi = (which == 'hi')
     k_lo_lut = None
     if is_hi:
+        fp_now = _icc_fp(kb, tac_base, tac_top, kmax)
         lo = CylLut(lo_path or LUT_CYL_LO, kb)
+        _check_lo_fp(lo, fp_now, verbose)
         k_lo_lut = lo.transform(lab)[:, 3]
         # 用户定的 K 扫描范围：(min(1.1·K0+10pp, 0.8·K_lo), 1.1·K_lo)
         lo_b = np.minimum(1.1 * k0 + 0.10, 0.8 * k_lo_lut)
         hi_b = 1.1 * k_lo_lut
         lo_k = np.clip(np.minimum(lo_b, hi_b), 0.0, kmax)
         hi_k = np.clip(np.maximum(lo_b, hi_b), 0.0, kmax)
-        step = L.HI_SCAN_STEP
     else:
+        fp_now = _icc_fp(kb, tac_base, tac_top, kmax)
         lo_k = np.zeros(Np)
         hi_k = cap
-        step = L.SCAN_STEP
 
-    # ---- 选择（v5.13k）：统一评分，四项乘积最小 ----
-    #   S = (Δh_n + ε) × (ΔC_n + ε) × (1 − K + ε) × (ΔL_n + ε)
-    #   四项归一化到 0~1（同权重）：
-    #     Δh_n = min(Δh / 10°, 1)     色相差
-    #     ΔC_n = min(|C*_回读 − C*_源| / 30, 1)   彩度差
-    #     1−K  = 1 − K（天然 0~1，K 越大该项越小 → 奖励高 K）
-    #     ΔL_n = min(|L*_回读 − L*_源| / 20, 1)   亮度差
-    #   ε = 0.03：防止某项为 0 时乘积退化为 0（例如 Δh=0 就无视其他三项）
-    #   lo 仍用原规则（de≤1 中 TAC 最小）
-    EPS = 0.03
+    # ---- 选择（v5.13o）----
+    #   hi：起点 0.95/1.05·K_lo 判方向 → 双向爬山（可早停）→ 硬界 [0.9·K_lo, 1.1·K_lo]
+    #   lo：粗扫 0.1 + 局部细扫 0.01，de≤DE_TOL 里 TAC 最小
+    #   评分 S = 5(Δh/10)² + 0.4(ΔC/30)² + 0.5(1−K)² + (ΔL/20)²（最小者胜）
     H_REF, C_REF, L_REF = 10.0, 30.0, 20.0
-    # ---- K 搜索（v5.13o）----
-    #   hi：起点 0.95/1.05·K_lo 判方向 → 爬山逼近 → 硬界 [0.9·K_lo, 1.1·K_lo]
-    #   lo：原扫描（[0, cap]，1% 自适应档数，TAC 最小）
-    #   评分 S = (Δh/10)² + 0.4×(ΔC/30)² + (1−K)² + (ΔL/20)²（最小者胜）
-    H_REF, C_REF, L_REF = 10.0, 30.0, 20.0
-    best_ok_tac = np.full(Np, np.inf)
-    best_ok_k = np.zeros(Np)
-    best_ok_cmy = np.zeros((Np, 3))
-    best_any_de = np.full(Np, np.inf)
-    best_any_k = k0.copy()
-    best_any_cmy = c0[:, :3].copy()
     best_S = np.full(Np, np.inf)
     best_S_k = np.zeros(Np)
     best_S_cmy = np.zeros((Np, 3))
 
-    def _score(back, k_t):
+    def _score(back, k_t, idx):
         h_back = np.arctan2(back[:, 2], back[:, 1])
-        dh = np.abs((np.degrees(h_back - h_all) + 180.0) % 360.0 - 180.0)
-        dC = np.abs(np.hypot(back[:, 1], back[:, 2]) - Cstar)
-        dL = np.abs(back[:, 0] - Lf)
+        dh = np.abs((np.degrees(h_back - h_all[idx]) + 180.0) % 360.0 - 180.0)
+        dC = np.abs(np.hypot(back[:, 1], back[:, 2]) - Cstar[idx])
+        dL = np.abs(back[:, 0] - Lf[idx])
         return (5.0 * np.minimum(dh / H_REF, 1.0) ** 2 +
                 0.4 * np.minimum(dC / C_REF, 1.0) ** 2 +
                 0.5 * np.clip(1.0 - k_t, 0.0, 1.0) ** 2 +
@@ -215,34 +320,54 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         _wL = np.clip((Lf - 20.0) / 80.0, 0.0, 1.0)
         _wL = _wL * _wL * (3.0 - 2.0 * _wL)
 
-        def _mk_k(k_raw):
-            return np.clip(k_raw * (1.0 - _wL) + k0 * _wL, 0.0, kmax)
+        def _mk_k(k_raw, idx):
+            wl = _wL[idx]
+            return np.clip(k_raw * (1.0 - wl) + k0[idx] * wl, 0.0, kmax)
 
-        def _eval(k_arr, cmy0):
-            ke = _mk_k(k_arr)
-            cmy, de = kb._solve(lab, ke, cmy0, iters=8)
+        def _eval(k_arr, cmy0, idx):
+            """对一个点集求 (S, cmy, de, ke)。v5.13ac：_solve 用 per_point + jac 2。"""
+            ke = _mk_k(k_arr, idx)
+            cmy, de = kb._solve(lab[idx], ke, cmy0, iters=8, jac_every=2, per_point=True)
             back = kb._cmyk2lab(np.concatenate([cmy, ke[:, None]], 1))
-            return _score(back, ke), cmy, de, ke
+            return _score(back, ke, idx), cmy, de, ke
 
-        SA, cmyA, deA, keA = _eval(kA, c0[:, :3])
-        SB, cmyB, deB, keB = _eval(kB, c0[:, :3])
+        _all = np.arange(Np)
+        SA, cmyA, deA, keA = _eval(kA, c0[:, :3], _all)
+        SB, cmyB, deB, keB = _eval(kB, c0[:, :3], _all)
         up = SB < SA                                    # True → K 增大方向
 
-        def _climb(start_K, start_S, start_cmy, start_de, start_ke, direction, iters=12):
+        def _climb(start_K, start_S, start_cmy, start_de, start_ke, direction, iters=None):
+            """单向爬山（v5.13ac：逐点早停，结果与旧 12 轮**逐位相同**）。
+
+            只冻结「后续迭代不可能再移动」的点：步进方向被硬界 [0.90, 1.10]·K_lo
+            夹住（K_nxt == K_cur）、或已经停在边界上。旧实现对这些点继续跑满 12 轮，
+            每轮重算 _eval（S 不变、K 不变），纯浪费；冻结后 K/S 与旧实现完全一致。
+            实测（20k 点）：K 100.00% 相同、max|ΔK|=0，爬山耗时 1.37x 提速。
+            （也曾按「步长 <1e-4」冻结，能到 1.77x，但 5.6% 点 K 差到 0.104，
+             超出「不改变默认分色结果」，故不用。）
+            """
+            iters = HI_CLIMB_ITERS if iters is None else iters
             K_cur = start_K.copy(); S_cur = start_S.copy()
             cmy_cur = start_cmy.copy(); de_cur = start_de.copy()
             ke_cur = start_ke.copy()
-            step = np.maximum(0.010 * KL, 0.002)
+            step = np.maximum(HI_CLIMB_STEP * KL, 0.002)
+            act = np.ones(len(K_cur), bool)
             for _it in range(iters):
-                K_nxt = np.clip(K_cur + direction * step, K_LO_LIM, K_HI_LIM)
-                S_nxt, cmy_nxt, de_nxt, ke_nxt = _eval(K_nxt, cmy_cur)
-                improved = (S_nxt < S_cur) & (np.abs(K_nxt - K_cur) > 1e-9)
-                K_cur = np.where(improved, K_nxt, K_cur)
-                S_cur = np.where(improved, S_nxt, S_cur)
-                cmy_cur = np.where(improved[:, None], cmy_nxt, cmy_cur)
-                de_cur = np.where(improved, de_nxt, de_cur)
-                ke_cur = np.where(improved, ke_nxt, ke_cur)
-                step = np.where(improved, step, step * 0.5)
+                idx = np.flatnonzero(act)
+                if len(idx) == 0:
+                    break
+                K_nxt = np.clip(K_cur[idx] + direction[idx] * step[idx],
+                                K_LO_LIM[idx], K_HI_LIM[idx])
+                S_nxt, cmy_nxt, de_nxt, ke_nxt = _eval(K_nxt, cmy_cur[idx], idx)
+                improved = (S_nxt < S_cur[idx]) & (np.abs(K_nxt - K_cur[idx]) > 1e-9)
+                at_bound = np.abs(K_nxt - K_cur[idx]) < 1e-9
+                gi = idx[improved]
+                K_cur[gi] = K_nxt[improved]; S_cur[gi] = S_nxt[improved]
+                cmy_cur[gi] = cmy_nxt[improved]; de_cur[gi] = de_nxt[improved]
+                ke_cur[gi] = ke_nxt[improved]
+                not_imp = ~improved
+                step[idx[not_imp]] *= 0.5
+                act[idx[not_imp & at_bound]] = False
             return K_cur, S_cur, cmy_cur, de_cur, ke_cur, step
 
         # v5.13p 双向验证：主方向 + 反方向各爬一次，取 S 更小者
@@ -264,48 +389,14 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         best_S = S_cur
         best_S_k = ke_cur          # v5.13r：存掺入 K0 之后的 K
         best_S_cmy = cmy_cur
-        # best_any（de 最小）用爬山过程的记录（近似：取当前解）
-        best_any_k = ke_cur.copy()
-        best_any_cmy = cmy_cur.copy()
-        best_any_de = de_cur.copy()
-        has_ok = np.isfinite(best_S)
         k_t = best_S_k
         cmy = best_S_cmy
         if verbose:
             print('  爬山完成 %d 点  %.0fs' % (
                 Np, __import__('time').time() - t0), flush=True)
     else:
-        # ---- lo：原扫描（[0, cap]，1% 自适应档数，TAC 最小）----
-        w_range = np.maximum(hi_k - lo_k, 1e-9)
-        n_coarse = np.maximum(np.floor(w_range / 0.01).astype(int) + 1, 2)
-        n_max1 = int(n_coarse.max())
-        for i in range(n_max1):
-            act = n_coarse > i
-            if not act.any():
-                break
-            idx = np.flatnonzero(act)
-            frac = i / np.maximum(n_coarse[idx] - 1, 1)
-            k_t_i = lo_k[idx] + frac * w_range[idx]
-            cmy_i, de_i = kb._solve(lab[idx], k_t_i, c0[idx, :3], iters=10)
-            tac_i = cmy_i.sum(1) + k_t_i
-            m = de_i < best_any_de[idx]
-            if m.any():
-                gi = idx[m]
-                best_any_de[gi] = de_i[m]; best_any_k[gi] = k_t_i[m]; best_any_cmy[gi] = cmy_i[m]
-            ok = de_i <= L.DE_TOL
-            better = ok & (tac_i < best_ok_tac[idx])
-            if better.any():
-                sel = idx[better]
-                best_ok_tac[sel] = tac_i[better]; best_ok_k[sel] = k_t_i[better]
-                best_ok_cmy[sel] = cmy_i[better]
-            if verbose and (i + 1) % 5 == 0:
-                print('  lo 扫描 %d/%d  %.0fs' % (i + 1, n_max1, __import__('time').time() - t0), flush=True)
-        has_ok = np.isfinite(best_ok_tac)
-        k_t = np.where(has_ok, best_ok_k, best_any_k)
-        cmy = np.where(has_ok[:, None], best_ok_cmy, best_any_cmy)
-        if verbose:
-            print('  lo 求到解 %d (%.1f%%)  %.0fs' % (int(has_ok.sum()), 100 * has_ok.mean(),
-                                                __import__('time').time() - t0), flush=True)
+        # ---- lo：粗扫 0.1 + 局部细扫 0.01（实现见模块级 _lo_search）----
+        k_t, cmy, has_ok = _lo_search(kb, lab, c0, lo_k, hi_k, verbose=verbose, t0=t0)
 
     # ---- 顺序（v5.13s）：中性灰补 K 在前，木色保护在后 ----
     #   （木色保护会把 K 降下来，必须放在中性灰补 K 之后，否则被补 K 覆盖）
@@ -322,13 +413,22 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         if moved.any():
             k_prev = k_t.copy()
             cmy = cmy.copy()
+            # v5.13ac：只对发生 K 变化的点（实测 145k/936k）做重解；旧实现每轮都在
+            # 全 936k 点上重解，未动的点在做恒等迭代。未变点保留 climb/前序结果。
+            sub = np.flatnonzero(moved)
+            cmy_s = cmy[sub].copy()
+            k_s = k_tgt[sub].copy()
+            k_ref = k_prev[sub]
             for _r in range(3):
-                cmy_try, de_n = kb._solve(lab, k_tgt, cmy, iters=12)
+                cmy_try, de_n = kb._solve(lab[sub], k_s, cmy_s, iters=12,
+                                          jac_every=2, per_point=True)
                 ok_n = de_n <= L.DE_TOL
-                cmy = np.where(ok_n[:, None], cmy_try, cmy)
-                k_tgt = np.where(ok_n, k_tgt, 0.5 * (k_prev + k_tgt))
+                cmy_s[ok_n] = cmy_try[ok_n]
+                k_s[~ok_n] = 0.5 * (k_ref[~ok_n] + k_s[~ok_n])
                 if ok_n.all():
                     break
+            cmy[sub] = cmy_s
+            k_tgt[sub] = k_s
             k_t = k_tgt
             if verbose:
                 print('  中性灰补 K %d 点 K 均 %+.1fpp' % (
@@ -349,7 +449,8 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
                     break
                 idx = np.where(active)[0]
                 k_try = np.maximum(k_before[idx] * (1.0 - s[idx] * wbh[idx]), lo_k[hit][idx])
-                cmy_try, de_try = kb._solve(lab_h[idx], k_try, cmy_final[idx], iters=10)
+                cmy_try, de_try = kb._solve(lab_h[idx], k_try, cmy_final[idx], iters=10,
+                                            jac_every=2, per_point=True)
                 ok = de_try <= L.WOOD_F_MAXDE
                 gi = idx[ok]
                 k_final[gi] = k_try[ok]; cmy_final[gi] = cmy_try[ok]
@@ -366,7 +467,8 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     if is_hi:
         c1 = SMOOTH_HI
         kk = np.clip(_blur3d(out[..., 3].copy(), L._mk_kern(*c1['K1'])), 0.0, kmax)
-        cmy_new, _ = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10)
+        cmy_new, _ = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
+                               jac_every=2, per_point=True)
         cmy_new = cmy_new.reshape(nL2, nC, nH2, 3)
         cmy_new = np.stack([_blur3d(cmy_new[..., i], L._mk_kern(*c1['CMY1'])) for i in range(3)], axis=3)
         # v5.13aa：跳过「解 K」（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级）
@@ -377,13 +479,15 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         _wL2 = np.clip((Lf - 20.0) / 80.0, 0.0, 1.0)
         _wL2 = (_wL2 * _wL2 * (3.0 - 2.0 * _wL2)).reshape(nL2, nC, nH2)
         kk2 = np.clip(kk2 * (1.0 - _wL2) + k0.reshape(nL2, nC, nH2) * _wL2, 0.0, kmax)
-        cmy_new2, de_f = kb._solve(lab, kk2.reshape(-1), cmy_new.reshape(-1, 3), iters=10)
+        cmy_new2, de_f = kb._solve(lab, kk2.reshape(-1), cmy_new.reshape(-1, 3), iters=10,
+                                   jac_every=2, per_point=True)
         cmy_new2 = cmy_new2.reshape(nL2, nC, nH2, 3)
         out = np.concatenate([cmy_new2, kk2[..., None]], axis=3)
     else:
         c2 = SMOOTH_LO
         kk = np.clip(_blur3d(out[..., 3].copy(), L._mk_kern(*c2['K'])), 0.0, kmax)
-        cmy_new, de_f = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10)
+        cmy_new, de_f = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
+                                  jac_every=2, per_point=True)
         cmy_new = cmy_new.reshape(nL2, nC, nH2, 3)
         cmy_new = np.stack([_blur3d(cmy_new[..., i], L._mk_kern(*c2['CMY'])) for i in range(3)], axis=3)
         out = np.concatenate([cmy_new, kk[..., None]], axis=3)
@@ -415,16 +519,23 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             _p95 * 100, (TAC_TOP - TAC_BASE) / max(_p95 - TAC_BASE, 1e-6),
             int(over.sum()), 100 * over.mean()), flush=True)
 
+    # v5.13ac：TAC 映射会改约 12% 格点的 CMY，之前打印的 de_f 是映射前的，不能当
+    # 验收值。这里对**映射后的最终 out** 重算一次 de，作为构建质量指标。
+    t_tac = __import__('time').time()
+    de_fin = np.linalg.norm(kb._cmyk2lab(np.ascontiguousarray(out.reshape(-1, 4))) - lab, axis=1)
     if verbose:
-        print('  平滑 %.0fs de均 %.3f p95 %.3f' % (
+        print('  平滑 %.0fs de均 %.3f p95 %.3f（映射前）' % (
             __import__('time').time() - t_s, float(de_f.mean()),
             float(np.percentile(de_f, 95))), flush=True)
+        print('  TAC 后 de均 %.3f p95 %.3f max %.3f（重算 %.0fs）' % (
+            float(de_fin.mean()), float(np.percentile(de_fin, 95)), float(de_fin.max()),
+            __import__('time').time() - t_tac), flush=True)
 
     p = out_path or (LUT_CYL_HI if is_hi else LUT_CYL_LO)
     q = np.round(np.clip(out, 0.0, 1.0) * 65535.0).astype(np.uint16)
     np.savez_compressed(p, lut=q, Lg=Lg.astype(np.float32), Cg=Cg.astype(np.float32),
                         hg=hg.astype(np.float32), nL=np.int32(nL2), nC=np.int32(nC),
-                        nH=np.int32(nH2))
+                        nH=np.int32(nH2), fp=np.array(json.dumps(fp_now)))
     if verbose:
         print('存盘 %s  %.1f MB  总用时 %.0fs' % (
             p, os.path.getsize(p) / 1048576, __import__('time').time() - t0), flush=True)
@@ -445,6 +556,14 @@ class CylLut:
         self.Lg = z['Lg'].astype(np.float32)
         self.Cg = z['Cg'].astype(np.float32)
         self.hg = z['hg'].astype(np.float32)
+        # v5.13ac：目标指纹（旧 LUT 无此键 → None，只告警）
+        self.fingerprint = None
+        if 'fp' in z.files:
+            try:
+                self.fingerprint = json.loads(str(z['fp'].item()))
+            except Exception:
+                self.fingerprint = None
+        z.close()
         self.nL, self.nC, self.nH = len(self.Lg), len(self.Cg), len(self.hg)
         self.flat = np.ascontiguousarray(self.lut.reshape(-1, 4))
         self._kb = kb
@@ -488,9 +607,12 @@ class CylLut:
             self._kb = core._get_kb(None)
         return self._kb
 
-    # ---------- 插值（v5.14：GPU 优先，numpy 回退）----------
+    # ---------- 插值（v5.15：GPU 优先，numpy 回退）----------
     GPU_MIN_PIXELS = 4_000_000      # 小于 4MP 走 numpy（GPU 启动开销不划算）
-    GPU_MAX_CHUNK = 4_000_000       # 单块上限，控制显存峰值
+    GPU_MAX_CHUNK = 1_000_000       # 单块上限（v5.13ac：4M→1M，显存峰值可控）
+    NUMPY_CHUNK = 131_072           # numpy 单块像素数（保证 8 个 gather 缓冲留在缓存）
+    NUMPY_THREADS = int(os.environ.get('KBOOST_LUT_THREADS', '8') or 8)
+    NUMPY_THREAD_MIN = 1_000_000    # 小于 1MP 单线程（线程启动开销不划算）
 
     def _gpu_ready(self):
         """懒加载 GPU 资源；不可用返回 None（并缓存 False 不再重试）。"""
@@ -505,30 +627,34 @@ class CylLut:
             if torch is None or dev is None:
                 return None
             kb = self.kb
+            # 索引计算保持 float64（与 numpy 路径位一致）；LUT 与权重走 float32（gather 快）
+            cmax_Lg = torch.from_numpy(np.ascontiguousarray(kb._cmax_Lg, np.float64)).to(dev)
+            cmax_hg = torch.from_numpy(np.ascontiguousarray(kb._cmax_hg, np.float64)).to(dev)
+            dL = float(kb._cmax_Lg[1] - kb._cmax_Lg[0]) if len(kb._cmax_Lg) > 1 else 2.0
+            dh = float(kb._cmax_hg[1] - kb._cmax_hg[0]) if len(kb._cmax_hg) > 1 else 6.0
             self._gpu = dict(
                 torch=torch, dev=dev,
-                lut=torch.from_numpy(self.flat).to(dev),
+                lut=torch.from_numpy(self.flat).to(dev),                 # float32
                 c_tab0=torch.from_numpy(self._c_tab0.astype(np.int64)).to(dev),
-                c_tabf=torch.from_numpy(self._c_tabf).to(dev),
+                c_tabf=torch.from_numpy(self._c_tabf.astype(np.float32)).to(dev),
                 h_i0=torch.from_numpy(self._h_i0.astype(np.int64)).to(dev),
                 h_i1=torch.from_numpy(self._h_i1.astype(np.int64)).to(dev),
-                h_fr=torch.from_numpy(self._h_fr).to(dev),
-                cmax=torch.from_numpy(np.ascontiguousarray(kb._cmax)).to(dev),
-                cmax_Lg0=float(kb._cmax_Lg[0]), cmax_nL=int(len(kb._cmax_Lg)),
-                cmax_hg0=float(kb._cmax_hg[0]), cmax_nH=int(len(kb._cmax_hg)),
+                h_fr=torch.from_numpy(self._h_fr.astype(np.float32)).to(dev),
+                cmax=torch.from_numpy(np.ascontiguousarray(kb._cmax, np.float64)).to(dev),
+                cmax_Lg=cmax_Lg, cmax_hg=cmax_hg,
+                cmax_dL=dL, cmax_dh=dh,
+                cmax_nL=int(len(kb._cmax_Lg)), cmax_nH=int(len(kb._cmax_hg)),
             )
             return self._gpu
         except Exception:
             self._gpu = False
             return None
 
-    def _cmax_gpu(self, lab, g):
-        """Cmax(L,h) 的双线性插值（GPU 版，与 KBooster._cmax_at 数值一致）。"""
+    def _cmax_gpu(self, L, h, g):
+        """Cmax(L,h) 双线性（GPU 版，float64 计算，与 KBooster._cmax_at_h 位一致）。"""
         torch = g['torch']
-        L, a, b = lab[:, 0], lab[:, 1], lab[:, 2]
-        h = torch.remainder(torch.rad2deg(torch.atan2(b, a)) + 360.0, 360.0)
-        li = torch.clamp((L - g['cmax_Lg0']) / 2.0, 0.0, g['cmax_nL'] - 1.001)
-        hj = torch.clamp((h - g['cmax_hg0']) / 6.0, 0.0, g['cmax_nH'] - 1.001)
+        li = torch.clamp((L - g['cmax_Lg'][0]) / g['cmax_dL'], 0.0, g['cmax_nL'] - 1.001)
+        hj = torch.clamp((h - g['cmax_hg'][0]) / g['cmax_dh'], 0.0, g['cmax_nH'] - 1.001)
         l0 = torch.floor(li).long()
         l1 = torch.clamp(l0 + 1, max=g['cmax_nL'] - 1)
         h0 = torch.floor(hj).long()
@@ -540,19 +666,20 @@ class CylLut:
                 tab[l0, h1] * (1 - fl) * fh + tab[l1, h1] * fl * fh)
 
     def _transform_gpu_chunk(self, lab, g):
+        """float64 索引 + float32 gather（v5.13ac：旧版整条链路 float64，fp64 慢 32~64x）。"""
         torch = g['torch']
         L, a, b = lab[:, 0], lab[:, 1], lab[:, 2]
         C = torch.sqrt(a * a + b * b)
         h = torch.remainder(torch.rad2deg(torch.atan2(b, a)) + 360.0, 360.0)
-        crel = torch.clamp(C / torch.clamp(self._cmax_gpu(lab, g), min=1e-6),
+        crel = torch.clamp(C / torch.clamp(self._cmax_gpu(L, h, g), min=1e-6),
                            0.0, self._c_max)
-        # L 索引
+        # L 索引（float64 → int64）
         li = torch.clamp((L - self.Lg[0]) / (self.Lg[-1] - self.Lg[0]) * (self.nL - 1),
                          0.0, self.nL - 1.001)
         l0 = torch.floor(li).long()
         l1 = torch.clamp(l0 + 1, max=self.nL - 1)
-        fl = li - l0.to(li.dtype)
-        # C 索引（查反解表）
+        fl = (li - l0.to(li.dtype)).to(torch.float32)
+        # C 索引（查反解表；表里已是 float32 权重）
         nct = len(self._c_tab0)
         ci = torch.clamp(crel / self._c_max * (nct - 1), 0.0, float(nct - 1)).long()
         c0 = g['c_tab0'][ci]
@@ -564,7 +691,7 @@ class CylLut:
         i0 = g['h_i0'][hi_]
         i1 = g['h_i1'][hi_]
         fh = g['h_fr'][hi_]
-        # 8 点三线性
+        # 8 点三线性（float32）
         nH, nC = self.nH, self.nC
         f = g['lut']
         b00 = (l0 * nC + c0) * nH
@@ -588,56 +715,95 @@ class CylLut:
     def transform(self, lab):
         lab = np.asarray(lab)
         if len(lab) >= self.GPU_MIN_PIXELS:
-            g = self._gpu_ready()
-            if g is not None:
-                out = np.empty((len(lab), 4), np.float32)
-                for s in range(0, len(lab), self.GPU_MAX_CHUNK):
-                    chunk = np.ascontiguousarray(lab[s:s + self.GPU_MAX_CHUNK], np.float64)
-                    t = g['torch'].from_numpy(chunk).to(g['dev'])
-                    out[s:s + len(chunk)] = self._transform_gpu_chunk(t, g)
-                return out
+            try:
+                g = self._gpu_ready()
+                if g is not None:
+                    out = np.empty((len(lab), 4), np.float32)
+                    for s in range(0, len(lab), self.GPU_MAX_CHUNK):
+                        chunk = np.ascontiguousarray(lab[s:s + self.GPU_MAX_CHUNK], np.float64)
+                        t = g['torch'].from_numpy(chunk).to(g['dev'])
+                        out[s:s + len(chunk)] = self._transform_gpu_chunk(t, g)
+                    return out
+            except Exception:
+                # GPU 异常（OOM/驱动/显存不足）→ 关掉 GPU，回退 numpy，不崩给用户
+                self._gpu = False
         return self._transform_numpy(lab)
+
+    # ---------- numpy（v5.13ac：分块 + np.take(out=) + 线程）----------
+    def _transform_numpy_range(self, lab, s, e, kb, out):
+        """处理 [s,e) 区间；分块用预分配的 np.take(out=) 缓冲，数值与旧实现逐位一致。
+
+        例：17.7 MP 实测 单线程 14.7 s → 8 线程 4.6 s；8 线程与单线程输出逐位相同。
+        """
+        with _XFORM_SEM:
+            CH = self.NUMPY_CHUNK
+            m = min(CH, e - s)
+            bufs = [np.empty((m, 4), np.float32) for _ in range(8)]
+            nH, nC = self.nH, self.nC
+            f = self.flat
+            nct = len(self._c_tab0)
+            nhi = len(self._h_i0)
+            Lg0 = self.Lg[0]; Lg_span = self.Lg[-1] - self.Lg[0]
+            for cs in range(s, e, CH):
+                ce = min(cs + CH, e)
+                mm = ce - cs
+                labc = lab[cs:ce]
+                L = labc[:, 0]; a = labc[:, 1]; b = labc[:, 2]
+                C = np.hypot(a, b)
+                h = (np.degrees(np.arctan2(b, a)) + 360.0) % 360.0
+                crel = np.clip(C / np.maximum(kb._cmax_at_h(L, h), 1e-6), 0.0, self._c_max)
+                li = np.clip((L - Lg0) / Lg_span * (self.nL - 1), 0, self.nL - 1.001)
+                l0 = np.floor(li).astype(np.int64)
+                l1 = np.minimum(l0 + 1, self.nL - 1)
+                fl = (li - l0).astype(np.float32)
+                ci = (crel / self._c_max * (nct - 1)).astype(np.int64)
+                ci = np.clip(ci, 0, nct - 1)
+                c0 = self._c_tab0[ci].astype(np.int64)
+                c1 = np.minimum(c0 + 1, self.nC - 1)
+                fc = self._c_tabf[ci]
+                hi_ = np.clip((h * 10.0).astype(np.int64), 0, nhi - 1)
+                i0 = self._h_i0[hi_].astype(np.int64)
+                i1 = self._h_i1[hi_].astype(np.int64)
+                fh = self._h_fr[hi_]
+                b00 = (l0 * nC + c0) * nH
+                b01 = (l0 * nC + c1) * nH
+                b10 = (l1 * nC + c0) * nH
+                b11 = (l1 * nC + c1) * nH
+                idx8 = (b00 + i0, b00 + i1, b01 + i0, b01 + i1,
+                        b10 + i0, b10 + i1, b11 + i0, b11 + i1)
+                for k in range(8):
+                    np.take(f, idx8[k], axis=0, out=bufs[k][:mm])
+                v = bufs
+                one_fh = 1.0 - fh
+                one_fc = 1.0 - fc
+                one_fl = 1.0 - fl
+                c00 = v[0][:mm] * one_fh[:, None] + v[1][:mm] * fh[:, None]
+                c01 = v[2][:mm] * one_fh[:, None] + v[3][:mm] * fh[:, None]
+                c10 = v[4][:mm] * one_fh[:, None] + v[5][:mm] * fh[:, None]
+                c11 = v[6][:mm] * one_fh[:, None] + v[7][:mm] * fh[:, None]
+                r0 = c00 * one_fc[:, None] + c01 * fc[:, None]
+                r1 = c10 * one_fc[:, None] + c11 * fc[:, None]
+                out[cs:ce] = r0 * one_fl[:, None] + r1 * fl[:, None]
 
     def _transform_numpy(self, lab):
         lab = np.asarray(lab, np.float64)
+        n = len(lab)
         kb = self.kb
-        C = np.hypot(lab[:, 1], lab[:, 2])
-        h = (np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) + 360.0) % 360.0
-        crel = np.clip(C / np.maximum(kb._cmax_at(lab), 1e-6), 0.0, self._c_max)
-        # L 索引（线性）
-        li = np.clip((lab[:, 0] - self.Lg[0]) / (self.Lg[-1] - self.Lg[0]) * (self.nL - 1),
-                     0, self.nL - 1.001)
-        l0 = np.floor(li).astype(np.int64)
-        l1 = np.minimum(l0 + 1, self.nL - 1)
-        fl = (li - l0).astype(np.float32)
-        # C 索引（查反解表）
-        ci = (crel / self._c_max * (len(self._c_tab0) - 1)).astype(np.int64)
-        ci = np.clip(ci, 0, len(self._c_tab0) - 1)
-        c0 = self._c_tab0[ci].astype(np.int64)
-        c1 = np.minimum(c0 + 1, self.nC - 1)
-        fc = self._c_tabf[ci]
-        # h 索引（查逆映射表）
-        hi_ = np.clip((h * 10.0).astype(np.int64), 0, len(self._h_i0) - 1)
-        i0 = self._h_i0[hi_].astype(np.int64)
-        i1 = self._h_i1[hi_].astype(np.int64)
-        fh = self._h_fr[hi_]
-        # 8 点三线性
-        nH, nC = self.nH, self.nC
-        f = self.flat
-        b00 = (l0 * nC + c0) * nH
-        b01 = (l0 * nC + c1) * nH
-        b10 = (l1 * nC + c0) * nH
-        b11 = (l1 * nC + c1) * nH
-        one_fh = 1.0 - fh
-        one_fc = 1.0 - fc
-        one_fl = 1.0 - fl
-        c00 = f[b00 + i0] * one_fh[:, None] + f[b00 + i1] * fh[:, None]
-        c01 = f[b01 + i0] * one_fh[:, None] + f[b01 + i1] * fh[:, None]
-        c10 = f[b10 + i0] * one_fh[:, None] + f[b10 + i1] * fh[:, None]
-        c11 = f[b11 + i0] * one_fh[:, None] + f[b11 + i1] * fh[:, None]
-        r0 = c00 * one_fc[:, None] + c01 * fc[:, None]
-        r1 = c10 * one_fc[:, None] + c11 * fc[:, None]
-        return r0 * one_fl[:, None] + r1 * fl[:, None]
+        out = np.empty((n, 4), np.float32)
+        nw = 1
+        if n >= self.NUMPY_THREAD_MIN:
+            nw = max(1, min(self.NUMPY_THREADS, n // self.NUMPY_CHUNK))
+        if nw <= 1:
+            self._transform_numpy_range(lab, 0, n, kb, out)
+            return out
+        from concurrent.futures import ThreadPoolExecutor
+        bounds = [int(round(i * n / nw)) for i in range(nw + 1)]
+        with ThreadPoolExecutor(max_workers=nw) as ex:
+            futs = [ex.submit(self._transform_numpy_range, lab, bounds[i], bounds[i + 1], kb, out)
+                    for i in range(nw)]
+            for fu in futs:
+                fu.result()
+        return out
 
 
 if __name__ == '__main__':

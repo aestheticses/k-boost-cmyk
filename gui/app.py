@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
 """k-boost-cmyk 图形界面（开源版）。
 
-三栏布局：左（输入 + 目标 ICC/LUT + 主要设置）／右（输出 + 说明 + 高级设置折叠）。
+两栏布局：左（输入 + 目标 ICC/LUT + 主要设置 ③）／右（输出 ④ + 说明 ⑤ + 高级设置 ⑥ 折叠）。
 本程序**不自带 LUT 与 ICC**：首次使用先选一个目标 CMYK profile 构建 LUT（约 12 分钟）。
+
+诚实标注：22 个可见参数里只有 8 个运行期生效；k_max/tac_max 只在「构建 LUT」对话框的
+TAC/K 输入框生效；其余 12 个构建期参数当前**未接线**（界面里标 ⚠，改它不改变 LUT/结果）。
 """
 import os
 import sys
 import time
+import copy
 import queue
 import threading
 
@@ -14,6 +18,14 @@ ROOT = (sys._MEIPASS if getattr(sys, 'frozen', False)
         else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'scripts'))
+
+# PyInstaller --windowed（exe）下 sys.stdout/stderr 为 None：先补空设备，
+# 否则任何 print（例如 core.save_psd 的回退提示）都会抛 AttributeError，
+# 把可恢复的 PSD 写入失败变成硬失败。旧版 app.py 有同样的保护。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
 
 def _lut_root():
@@ -41,7 +53,7 @@ except Exception:
     TkinterDnD = tk.Tk
     DND_FILES = None
 
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.3.1'
 LUT_ROOT = _lut_root()
 
 cfg = config.BoostConfig()
@@ -92,11 +104,19 @@ class App:
         self.results = []
         self.icc_path = None
         self.lut_dir = None
+        # 参数面板：控件引用（转换时禁用）+ 同步函数（恢复默认时刷新显示）
+        self._param_widgets = []
+        self._target_widgets = []
+        self._syncers = []
+        self._syncing = False
+        self._closing = False
 
         root.title('提黑保色转 CMYK  v%s' % APP_VERSION)
         root.configure(bg=BG)
-        root.geometry('980x900')
-        root.minsize(960, 760)
+        screen_h = root.winfo_screenheight()
+        normal_h = min(900, max(620, screen_h - 120))
+        root.geometry('980x%d' % normal_h)
+        root.minsize(960, min(760, max(560, screen_h - 160)))
 
         self._top()
         main = tk.Frame(root, bg=BG)
@@ -121,6 +141,8 @@ class App:
         self._detect_lut()
         self._q = queue.Queue()
         self._pump()
+        # 关窗统一走 _on_close：转换/构建进行中时拒绝关闭，避免留下半写产物
+        self.root.protocol('WM_DELETE_WINDOW', self._on_close)
         self.log('就绪。首次使用：② 选择目标 ICC → 构建 LUT（约 12 分钟）。')
 
     # ---------------- 顶部 ----------------
@@ -132,7 +154,10 @@ class App:
         tk.Label(top, text='v%s' % APP_VERSION, font=F_S, bg=CARD, fg=MUTED).pack(side='left')
         try:
             import lut_backend
-            dev = 'GPU' if lut_backend.pick_device()[0] is not None else 'CPU'
+            _torch, _dev = lut_backend.pick_device()
+            # 注意：pick_device() 返回 (torch, device)；装了 torch 但没有可用 GPU 时
+            # device 为 None，仍走 numpy。只看 torch 会误报 GPU（C 报告 C06）。
+            dev = 'GPU' if (_torch is not None and _dev is not None) else 'CPU'
             txt = '● ' + dev
         except Exception:
             dev, txt = 'CPU', '● CPU'
@@ -210,8 +235,9 @@ class App:
         self.icc_entry = tk.Entry(r, font=F_N, relief='solid', bd=1)
         self.icc_entry.pack(side='left', fill='x', expand=True)
         self.icc_entry.insert(0, '（未选择 —— 点右侧按钮）')
-        tk.Button(r, text='选择…', font=F_S, relief='flat', bg='#eef1f5', cursor='hand2',
-                  padx=6, command=self.pick_icc).pack(side='left', padx=(4, 0))
+        self.icc_btn = tk.Button(r, text='选择…', font=F_S, relief='flat', bg='#eef1f5',
+                                 cursor='hand2', padx=6, command=self.pick_icc)
+        self.icc_btn.pack(side='left', padx=(4, 0))
         r2 = tk.Frame(s.body, bg=CARD)
         r2.pack(fill='x', padx=8, pady=(0, 4))
         tk.Label(r2, text='LUT', font=F_N, bg=CARD, fg=TXT, width=3, anchor='w').pack(side='left')
@@ -220,6 +246,7 @@ class App:
         self.build_btn = tk.Button(r2, text='构建…', font=F_S, relief='flat', bg='#eef1f5',
                                    cursor='hand2', padx=6, command=self.start_build)
         self.build_btn.pack(side='left', padx=6)
+        self._target_widgets += [self.icc_entry, self.icc_btn, self.build_btn]
 
     def pick_icc(self):
         from tkinter import filedialog
@@ -288,17 +315,27 @@ class App:
             self.lut_label.configure(text='○ 未构建 —— 点「构建…」（约 12 分钟）', fg=WARN)
 
     # ---------------- ③ 主要设置 / ⑥ 高级设置 ----------------
+    def _on_check(self, key, var):
+        if self._syncing:
+            return
+        setattr(cfg, key, bool(var.get()))
+
     def _ctrl(self, parent, key):
         meta = config.PARAM_META[key]
+        unwired = config.is_unwired(meta)
+        mark = ' ⚠' if unwired else ''
+        fg = WARN if unwired else TXT
         row = tk.Frame(parent, bg=CARD)
         row.pack(fill='x', padx=8, pady=ROW_PY)
         w = meta.get('gui', {}).get('widget', 'slider')
         if w == 'check':
             var = tk.BooleanVar(value=getattr(cfg, key))
-            tk.Checkbutton(row, text='%s  %s' % (meta['zh'], meta['en']), variable=var,
-                           font=F_N, bg=CARD, fg=TXT, anchor='w', activebackground=CARD,
-                           selectcolor=CARD, command=lambda: setattr(cfg, key, var.get())
-                           ).pack(side='left')
+            cb = tk.Checkbutton(row, text='%s  %s%s' % (meta['zh'], meta['en'], mark), variable=var,
+                                font=F_N, bg=CARD, fg=fg, anchor='w', activebackground=CARD,
+                                selectcolor=CARD, command=lambda: self._on_check(key, var))
+            cb.pack(side='left')
+            self._param_widgets.append(cb)
+            self._syncers.append(lambda k=key, v=var: v.set(bool(getattr(cfg, k))))
         elif w == 'combo':
             labels = meta.get('gui', {}).get('labels', {})
             vals = list(labels.keys()) if labels else meta.get('enum', [])
@@ -306,10 +343,13 @@ class App:
             cb = ttk.Combobox(row, values=[labels[v] for v in vals], textvariable=var,
                               width=22, state='readonly', font=F_S)
             cb.pack(side='left')
-            tk.Label(row, text=meta['zh'], font=F_N, bg=CARD, fg=TXT, width=14,
+            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=14,
                      anchor='w').pack(side='left', padx=(0, 6))
+            self._param_widgets.append(cb)
+            self._syncers.append(
+                lambda k=key, v=var, l=labels: v.set(l.get(getattr(cfg, k), str(getattr(cfg, k)))))
         elif w == 'slider2':
-            tk.Label(row, text=meta['zh'], font=F_N, bg=CARD, fg=TXT, width=14,
+            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=14,
                      anchor='w').pack(side='left')
             subs = []
             rng = meta.get('range', [[0, 1], [0, 1]])
@@ -327,20 +367,27 @@ class App:
                               fg=MUTED, width=5)
                 lb.pack(side='left', padx=(0, 6))
                 subs.append((sv, lb, j))
+                self._param_widgets.append(sc)
 
-            def on2(*_a):
-                vals = [s[0].get() for s in subs]
-                setattr(cfg, key, [float(v) for v in vals])
-                for s in subs:
-                    s[1].configure(text=fmts[s[2]].format(s[0].get()))
+            def on2(*_a, _k=key, _subs=subs, _fmts=fmts):
+                if not self._syncing:
+                    setattr(cfg, _k, [float(s[0].get()) for s in _subs])
+                for s in _subs:
+                    s[1].configure(text=_fmts[s[2]].format(s[0].get()))
             for sv, _, _ in subs:
                 sv.trace_add('write', on2)
+
+            def sync2(_k=key, _subs=subs):
+                vals = list(getattr(cfg, _k))
+                for s, _lb, j in _subs:
+                    s.set(float(vals[j]))
+            self._syncers.append(sync2)
         else:
             rng = meta.get('range', [0, 1])
             step = meta.get('gui', {}).get('step', 0.01)
             val = float(getattr(cfg, key))
             sv = tk.DoubleVar(value=val)
-            tk.Label(row, text=meta['zh'], font=F_N, bg=CARD, fg=TXT, width=14,
+            tk.Label(row, text=meta['zh'] + mark, font=F_N, bg=CARD, fg=fg, width=14,
                      anchor='w').pack(side='left')
             sc = tk.Scale(row, from_=rng[0], to=rng[1], resolution=step,
                           orient='horizontal', variable=sv, length=180,
@@ -351,8 +398,11 @@ class App:
             ent = tk.Entry(row, font=F_N, width=6, justify='right', relief='solid', bd=1)
             ent.insert(0, _fmt(meta, val))
             ent.pack(side='left')
+            self._param_widgets += [sc, ent]
 
             def apply_entry(*_a, _k=key, _e=ent, _v=sv, _m=meta):
+                if self._syncing:
+                    return
                 try:
                     v = float(_e.get().strip())
                 except ValueError:
@@ -363,28 +413,69 @@ class App:
             ent.bind('<FocusOut>', apply_entry)
 
             def on_slider(*_a, _k=key, _e=ent, _v=sv, _m=meta):
-                setattr(cfg, _k, float(_v.get()))
+                if not self._syncing:
+                    setattr(cfg, _k, float(_v.get()))
                 _e.delete(0, 'end')
                 _e.insert(0, _fmt(_m, _v.get()))
             sv.trace_add('write', on_slider)
-        tk.Button(row, text='?', font=F_S, relief='flat', bg='#eef1f5', cursor='hand2',
-                  padx=3, command=lambda k=key: self.show_help(k)).pack(side='left', padx=(4, 0))
+
+            def sync1(_k=key, _v=sv, _e=ent, _m=meta):
+                val = float(getattr(cfg, _k))
+                _v.set(val)
+                _e.delete(0, 'end')
+                _e.insert(0, _fmt(_m, val))
+            self._syncers.append(sync1)
+        hb = tk.Button(row, text='?', font=F_S, relief='flat', bg='#eef1f5', cursor='hand2',
+                       padx=3, command=lambda k=key: self.show_help(k))
+        hb.pack(side='left', padx=(4, 0))
+        self._param_widgets.append(hb)
+
+    def _refresh_from_cfg(self):
+        """把 cfg 的真实值刷到所有控件上（恢复默认/载入配置后用）。"""
+        self._syncing = True
+        try:
+            for fn in self._syncers:
+                try:
+                    fn()
+                except Exception:
+                    pass
+        finally:
+            self._syncing = False
+
+    def _set_widgets_state(self, widgets, enabled):
+        for w in widgets:
+            try:
+                if isinstance(w, ttk.Combobox):
+                    w.configure(state='readonly' if enabled else 'disabled')
+                else:
+                    w.configure(state='normal' if enabled else 'disabled')
+            except Exception:
+                pass
+
+    def _lock_ui(self, locked):
+        """转换/构建期间锁住参数与目标控件，避免「跑一半改参数」。"""
+        self._set_widgets_state(self._param_widgets, not locked)
+        self._set_widgets_state(self._target_widgets, not locked)
 
     def show_help(self, key):
         meta = config.PARAM_META[key]
         win = tk.Toplevel(self.root)
         win.title(meta['zh'])
         win.configure(bg=CARD)
-        win.geometry('520x420')
+        win.geometry('520x460')
         t = tk.Text(win, wrap='word', font=F_N, bg=CARD, relief='flat', padx=12, pady=10)
         t.pack(fill='both', expand=True)
-        t.insert('1.0', '%s / %s\n\n%s\n\n%s\n' % (
-            meta['zh'], meta['en'], meta.get('physics_zh', ''), meta.get('physics_en', '')))
+        t.insert('1.0', '%s / %s\n\n状态：%s\n\n%s\n\n%s\n' % (
+            meta['zh'], meta['en'], config.param_status_text(meta, zh=True),
+            meta.get('physics_zh', ''), meta.get('physics_en', '')))
         t.configure(state='disabled')
 
     def _sec_main(self, parent):
         s = Section(parent, '③ 主要设置')
         s.pack(fill='both', expand=True, pady=(5, 0))
+        tk.Label(s.body, text='⚠ = 构建期参数，当前版本未接线：改它不会改变 LUT / 转换结果',
+                 font=F_S, bg=CARD, fg=WARN, anchor='w', wraplength=520,
+                 justify='left').pack(fill='x', padx=9, pady=(3, 1))
         for k in [k for k, m in config.PARAM_META.items() if m['group'] == 'main']:
             self._ctrl(s.body, k)
 
@@ -393,25 +484,36 @@ class App:
         box.pack(fill='x', pady=(5, 0))
         body = box.body
         body.pack_forget()
+        screen_h = self.root.winfo_screenheight()
+        normal_h = min(900, max(620, screen_h - 120))
+        adv_h = min(1100, max(normal_h, screen_h - 80))
 
         def toggle():
             if body.winfo_ismapped():
                 body.pack_forget()
                 btn.configure(text='展开 ▾')
-                self.root.geometry('980x900')
+                self.root.geometry('980x%d' % normal_h)
             else:
                 body.pack(fill='x')
                 btn.configure(text='收起 ▴')
-                self.root.geometry('980x1100')
+                self.root.geometry('980x%d' % adv_h)
 
         def reset():
             cfg.reset_to_default()
-            messagebox.showinfo('已恢复', '所有参数已恢复为默认值')
+            self._refresh_from_cfg()
+            messagebox.showinfo(
+                '已恢复',
+                '所有参数已恢复为默认值并刷新界面。\n\n'
+                '注意：标 ⚠ 的构建期参数当前未接线，恢复默认也不会改变已构建的 LUT；\n'
+                'K 上限 / TAC 上限请在「构建 LUT」对话框里设置。')
         tk.Button(box.head, text='恢复默认', font=F_S, relief='flat', bg=BG, fg=MUTED,
                   cursor='hand2', command=reset).pack(side='right', padx=(0, 8))
         btn = tk.Button(box.head, text='展开 ▾', font=F_S, relief='flat', bg=BG,
                         fg=ACC, cursor='hand2', command=toggle)
         btn.pack(side='right')
+        tk.Label(body, text='⚠ = 构建期参数，当前版本未接线（仅 k_max/tac_max 在构建对话框里生效）',
+                 font=F_S, bg=CARD, fg=WARN, anchor='w', wraplength=520,
+                 justify='left').pack(fill='x', padx=9, pady=(3, 1))
         for k in [k for k, m in config.PARAM_META.items() if m['group'] == 'advanced']:
             self._ctrl(body, k)
 
@@ -450,9 +552,12 @@ class App:
         tips = [
             '· 程序不自带 ICC/LUT：先选目标 profile 构建一次 LUT，之后可复用。',
             '· LUT 构建约 12 分钟（lo 8 分钟 + hi 4 分钟）。',
-            '· TAC 上限 / K 上限在构建时按 ICC 自动推荐，可在构建对话框里改。',
-            '· 改噪点/抖动/软化不影响 LUT，无需重建；改分流、平滑、K/TAC 才需重建。',
-            '· 参数旁的「?」可查看物理意义（中英）。',
+            '· TAC 上限 / K 上限在「构建…」对话框里设置（③/⑥ 里的 k_max/tac_max 不会传给构建器）。',
+            '· ⚠ = 构建期参数，当前版本未接线：改它不会改变 LUT，也不会改变转换结果。',
+            '· 运行期参数（提亮/噪点/抖动/台阶软化/V 判据/分流/平滑开关等）改完立即生效。',
+            '· 开始转换后会锁定参数与目标控件，避免同一批文件用不同参数。',
+            '· 「恢复默认」会同时刷新界面显示；参数旁的「?」可查看中英物理意义。',
+            '· 平台：目前仅 Windows x64（lcms2 为 Windows DLL）。',
         ]
         for t in tips:
             tk.Label(s.body, text=t, font=F_S, bg=CARD, fg=MUTED, wraplength=250,
@@ -534,6 +639,10 @@ class App:
         dlg.title('构建 LUT')
         dlg.configure(bg=CARD)
         dlg.geometry('520x300')
+        # 模态：防止同时开多个构建对话框、各起一个线程写同一个目录
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.protocol('WM_DELETE_WINDOW', dlg.destroy)
         tk.Label(dlg, text=info['desc'] or os.path.basename(self.icc_path), font=F_H,
                  bg=CARD, fg=TXT).pack(anchor='w', padx=14, pady=(12, 2))
         tk.Label(dlg, text='md5 %s' % info['md5'], font=F_S, bg=CARD, fg=MUTED).pack(anchor='w', padx=14)
@@ -558,12 +667,18 @@ class App:
         out_dir = os.path.join(LUT_ROOT, name or 'custom')
 
         def go():
+            # 再查一次：防止对话框打开期间另一处已开始构建/转换
+            if self.building or self.running:
+                dlg.destroy()
+                messagebox.showwarning('正在运行', '已有构建/转换在跑，等它完成再试。')
+                return
             try:
                 tac = float(tac_e.get())
                 kmax = float(kmax_e.get())
             except ValueError:
                 messagebox.showerror('数值无效', 'TAC / K 要填数字（百分数，如 330 / 93）')
                 return
+            dlg.grab_release()
             dlg.destroy()
             self._build_async(out_dir, tac, kmax)
         tk.Button(bf, text='开始构建', font=F_H, bg=ACC, fg='white', relief='flat',
@@ -573,6 +688,8 @@ class App:
 
     def _build_async(self, out_dir, tac, kmax):
         self.building = True
+        icc_path = self.icc_path          # 线程内用快照，避免用户中途改 ICC
+        self._lock_ui(True)
         self.build_btn.configure(state='disabled')
         self.prog.configure(mode='indeterminate')
         self.prog.start(12)
@@ -592,7 +709,7 @@ class App:
 
             try:
                 with contextlib.redirect_stdout(_W()):
-                    build_lut.build(self.icc_path, out_dir, 'both',
+                    build_lut.build(icc_path, out_dir, 'both',
                                     verbose=True, tac=tac, kmax=kmax)
                 self.ui(lambda: self._build_done(out_dir, None))
             except Exception as e:
@@ -601,6 +718,7 @@ class App:
 
     def _build_done(self, out_dir, err):
         self.building = False
+        self._lock_ui(False)
         self.build_btn.configure(state='normal')
         self.prog.stop()
         self.prog.configure(mode='determinate', value=0)
@@ -626,11 +744,13 @@ class App:
         if not self.lut_dir:
             messagebox.showwarning('LUT 未就绪', '先构建 LUT（或选择已构建过的 ICC）')
             return
-        errs = cfg.errors()
+        # 参数快照：worker 只读这份副本，用户在转换中拖滑块也不会影响本批结果
+        snapshot = copy.deepcopy(cfg)
+        errs = snapshot.errors()
         if errs:
             messagebox.showerror('参数错误', '\n'.join(errs))
             return
-        warns = cfg.warnings()
+        warns = snapshot.warnings()
         for w in warns:
             self.log(w)
 
@@ -640,22 +760,28 @@ class App:
             messagebox.showerror('目标设置失败', repr(e))
             return
         os.makedirs(outdir, exist_ok=True)
+        prefix = self.prefix_entry.get().strip()
+        prefix_hi = self.prefix_hi_entry.get().strip() or prefix
 
-        # 参数快照
+        # 参数快照（可复现）：config 是对象（不是字符串），可直接喂回 --config
         import json
         try:
             with open(os.path.join(outdir, 'run_config.json'), 'w', encoding='utf-8') as fh:
-                json.dump({'config': cfg.to_json(),
-                           'target': {'icc': self.icc_path, 'lut_dir': self.lut_dir}},
-                          fh, ensure_ascii=False, indent=2)
+                json.dump({
+                    'schema': 'k-boost-cmyk/run_config@2',
+                    'config': snapshot.to_dict(),
+                    'lut_hash': snapshot.lut_hash(),
+                    'target': {'icc': self.icc_path, 'lut_dir': self.lut_dir},
+                    'files': [os.path.basename(f) for f in self.files],
+                    'prefix': prefix, 'prefix_hi': prefix_hi,
+                }, fh, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
         self.running = True
         self.start_btn.configure(state='disabled', text='转换中…')
+        self._lock_ui(True)          # 转换期间锁住参数与目标控件
         self.prog.configure(mode='determinate', value=0, maximum=len(self.files))
-        prefix = self.prefix_entry.get().strip()
-        prefix_hi = self.prefix_hi_entry.get().strip() or prefix
         n = len(self.files)
         self.log('开始转换 %d 个文件 → %s' % (n, outdir))
 
@@ -668,8 +794,8 @@ class App:
         def work():
             try:
                 res = core.process_files_parallel(
-                    self.files, outdir, prefix, prefix_hi=prefix_hi,
-                    low_sat_ratio=cfg.split_threshold, cfg=cfg, progress=prog)
+                    list(self.files), outdir, prefix, prefix_hi=prefix_hi,
+                    low_sat_ratio=snapshot.split_threshold, cfg=snapshot, progress=prog)
                 self.ui(lambda: self._convert_done(res, None))
             except Exception as e:
                 self.ui(lambda: self._convert_done([], e))
@@ -677,6 +803,7 @@ class App:
 
     def _convert_done(self, res, err):
         self.running = False
+        self._lock_ui(False)
         self.start_btn.configure(state='normal', text='开始转换')
         if err:
             self.log('转换失败：%r' % err)
@@ -693,6 +820,17 @@ class App:
         self.status.configure(text='完成：成功 %d / %d' % (ok, len(res)))
         if ok == len(res):
             messagebox.showinfo('完成', '全部 %d 个文件转换完成' % ok)
+
+    def _on_close(self):
+        """关窗：转换/构建进行中拒绝关闭，避免线程被直接杀死、留下半写产物。"""
+        if self.running or self.building:
+            messagebox.showwarning(
+                '正在运行',
+                '转换 / LUT 构建还在进行，直接关窗会中断并可能留下不完整文件。\n'
+                '请等它完成后再关闭。')
+            return
+        self._closing = True
+        self.root.destroy()
 
 
 def main():

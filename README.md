@@ -4,6 +4,10 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+> **平台：仅 Windows x64。** lcms2 运行时是 Windows DLL（`scripts/liblcms2-2.dll`），源码与 exe 目前都只在 Windows 上可用；macOS / Linux 暂不支持。
+>
+> **Platform: Windows x64 only.** The lcms2 runtime is a Windows DLL (`scripts/liblcms2-2.dll`); both the source and the prebuilt exe currently run on Windows only. macOS / Linux are not supported.
+
 **装进 DeepSeek Harness**：`git clone -b skill https://github.com/aestheticses/k-boost-cmyk.git ~/.dsh/skills/k-boost-cmyk`，然后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」。不想装技能也行：`pip install -r requirements.txt` 后直接跑 `cli/run.py`（见「三步上手」）。
 
 **Use it inside DeepSeek Harness**: `git clone -b skill https://github.com/aestheticses/k-boost-cmyk.git ~/.dsh/skills/k-boost-cmyk`, then ask the agent to "K-boost these images" or "convert these to Japan CMYK". No DSH? Install the requirements and run `cli/run.py` (see Quick start).
@@ -188,17 +192,17 @@ No transparency → CMYK JPEG (q100 4:4:4, target ICC embedded, 8-bit Bayer dith
 
 ## 安装 ｜ Install
 
-用 Python 3.10+，Windows 下 lcms2 运行时已附带（`scripts/liblcms2-2.dll`）。
+**仅 Windows x64**，Python 3.10+；lcms2 运行时已随仓库附带（`scripts/liblcms2-2.dll`）。
 
 ```bash
 git clone https://github.com/aestheticses/k-boost-cmyk.git
 cd k-boost-cmyk
 pip install -r requirements.txt
 pip install tkinterdnd2     # 只有 GUI 需要 / GUI only
-pip install torch           # 可选：GPU 加速 LUT 插值 / optional GPU acceleration
+pip install torch           # 可选：GPU 加速 LUT 插值（仅源码，exe 不含）/ optional
 ```
 
-Python 3.10+. The lcms2 runtime is bundled on Windows (`scripts/liblcms2-2.dll`).
+**Windows x64 only**, Python 3.10+. The lcms2 runtime ships with the repo (`scripts/liblcms2-2.dll`).
 
 **GPU 加速（仅源码，exe 不含）**：装上 torch 即自动启用 —— LUT 三线性插值走 GPU（CUDA / ROCm / Intel XPU / 华为 NPU 自动探测），台阶软化也走 GPU，其他阶段（A2B、lcms、抖动）仍是 CPU。**≥4 MP 的图走 GPU，小图自动回退 numpy**（省掉启动开销）；没装 torch 或设 `KBOOST_NO_GPU=1` 时全程 CPU，结果完全一致（12.8 MP 实测最大差异 1.2e-7，量化后仅 3 个码值差 1）。12.8 MP 单张全流程：CPU 约 14.7 s → GPU 约 6.8 s。**Release 里的 exe 是纯 CPU 版**（带 torch 会让体积从 39 MB 涨到 4.36 GB）。
 
@@ -230,20 +234,35 @@ TAC and K limits are recommended from the profile name (Japan 330%/93%, US SWOP 
 
 ```bash
 python cli/run.py --out 输出目录 --lut-dir luts/japan2001 --prefix CMYK_ --prefix-hi HI_ 图片文件夹
+python cli/run.py --out 输出目录 --lut-dir luts/japan2001 --dry-run 图片文件夹   # 只检查参数/目标
 python gui/app.py     # 图形界面 / GUI
 ```
 
-详细说明（ICC 从哪找、构建耗时、什么时候必须重建）：[docs/icc-workflow.md](docs/icc-workflow.md)
+每次真实转换会在输出目录写 `run_config.json`（参数对象 + `lut_hash` + 目标 + 文件清单），可用 `--config 上次目录/run_config.json` 复现同一批参数。完整说明（ICC 从哪找、构建耗时、退出码、参数实际生效情况）：[docs/icc-workflow.md](docs/icc-workflow.md)
 
-Full details (where to find profiles, build times, when a rebuild is required): [docs/icc-workflow.md](docs/icc-workflow.md)
+Full details (where to find profiles, build times, exit codes, which parameters actually apply): [docs/icc-workflow.md](docs/icc-workflow.md)
 
 <br>
 
 ## 参数 ｜ Parameters
 
-共 22 个可调参数（主要 11 + 高级 11），每个都带中英双语物理意义；其中 `tac_max` / `k_max` 是**构建期参数**，改了必须重建 LUT。
+共 **22 个可见参数**，但当前版本**并非全部生效**（诚实说明；GUI 里未接线的标 ⚠，CLI `--help` 有标注）：
 
-22 adjustable parameters (11 main + 11 advanced), each documented with its physical meaning in Chinese and English. `tac_max` / `k_max` are **build-time** limits — changing them requires rebuilding the LUT.
+| 类别 | 数量 | 参数 | 说明 |
+|---|---|---|---|
+| 运行期生效 | 8 | `rgb_lighten`、`noise_level`、`bayer_dither`、`step_soften_enable`、`v_protect_threshold`、`v_transition_band`、`split_threshold`、`color_c_thr` | 改完立即生效，不影响 LUT |
+| 构建期（构建对话框） | 2 | `k_max`、`tac_max` | 只在「构建 LUT」对话框（或 `--tac/--kmax`）生效；GUI/CLI 里这两个字段的值不会传给构建器 |
+| 构建期但未接线 | 12 | `wood_guard`、`wood_guard_strength`、`light_gray_guard`、`light_gray_strength`、`lut_smooth`、`de_tol`、`hi_r_lo`、`hi_r_hi`、`smooth_lo_k`、`smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy` | 当前版本改它们**不会**改变 LUT，也不会改变转换结果；保留是为将来接线 |
+
+22 visible parameters, **not all effective in this version** (honest disclosure; GUI marks unwired ones with ⚠):
+
+| Group | Count | Parameters | Notes |
+|---|---|---|---|
+| Effective at run time | 8 | `rgb_lighten`, `noise_level`, `bayer_dither`, `step_soften_enable`, `v_protect_threshold`, `v_transition_band`, `split_threshold`, `color_c_thr` | Apply immediately; LUT unaffected |
+| Build-time (dialog) | 2 | `k_max`, `tac_max` | Applied via the Build-LUT dialog (or `--tac/--kmax`); these config fields are not passed to the builder |
+| Build-time, NOT wired | 12 | `wood_guard`, `wood_guard_strength`, `light_gray_guard`, `light_gray_strength`, `lut_smooth`, `de_tol`, `hi_r_lo`, `hi_r_hi`, `smooth_lo_k`, `smooth_lo_cmy`, `smooth_hi_k`, `smooth_hi_cmy` | Changing them currently changes neither the LUT nor the conversion |
+
+逐项状态与中英物理意义：
 
 - [docs/switches.zh.md](docs/switches.zh.md)
 - [docs/switches.en.md](docs/switches.en.md)

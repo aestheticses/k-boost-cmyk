@@ -1,4 +1,4 @@
-# 构建开源版 GUI exe（不含 ICC / LUT）
+# 构建开源版 GUI exe（不含 ICC / LUT；Windows x64，纯 CPU 版）
 # 用法：在仓库根目录执行  powershell -ExecutionPolicy Bypass -File packaging\build_exe.ps1
 $ErrorActionPreference = 'Stop'
 $ROOT = Split-Path -Parent $PSScriptRoot
@@ -7,7 +7,11 @@ Set-Location $ROOT
 $py = Get-Command python -ErrorAction SilentlyContinue
 if (-not $py) { throw '找不到 python，请先安装 Python 3.10+ 并加入 PATH' }
 
-Write-Host "构建 k-boost-cmyk GUI exe（不含 ICC/LUT）..." -ForegroundColor Cyan
+# 清掉旧产物，避免把上一次的 exe 当成新构建结果（脚本末尾只检查文件是否存在）
+$old = Join-Path $ROOT 'dist\k-boost-cmyk.exe'
+if (Test-Path $old) { Remove-Item -LiteralPath $old -Force; Write-Host "已删除旧 exe：$old" }
+
+Write-Host "构建 k-boost-cmyk GUI exe（不含 ICC/LUT，仅 Windows x64）..." -ForegroundColor Cyan
 & python -m PyInstaller --noconfirm --clean `
     --distpath "$ROOT\dist" `
     --workpath "$ROOT\build" `

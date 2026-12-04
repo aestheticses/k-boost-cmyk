@@ -39,7 +39,11 @@ def _md5(path):
 
 
 def _params_snapshot():
-    """参与 LUT 内容的关键参数（写进 meta.json，便于复现与比对）。"""
+    """参与 LUT 内容的关键参数（写进 meta.json，便于复现与比对）。
+
+    v5.13ac：旧版这里写 lut_cmyk 的 SCAN_STEP/HI_SCAN_STEP，与实际构建用的 lo
+    全扫 1% / hi 爬山 1%·K_lo 都不符；现在只写 lut_cyl 实际生效的参数。
+    """
     import lut_cyl as C
     import lut_cmyk as L
     return {
@@ -48,10 +52,12 @@ def _params_snapshot():
         'smooth_lo': {k: list(v) for k, v in C.SMOOTH_LO.items()},
         'smooth_hi': {k: list(v) for k, v in C.SMOOTH_HI.items()},
         'k_max': L.K_MAX, 'de_tol': L.DE_TOL,
-        'scan_step': L.SCAN_STEP, 'hi_scan_step': L.HI_SCAN_STEP,
-        'hi_r_lo': L.HI_R_LO, 'hi_r_hi': L.HI_R_HI,
+        'lo_scan': {'coarse_step': C.LO_SCAN_COARSE, 'fine_step': C.LO_SCAN_FINE,
+                    'fine_per_side': C.LO_FINE_PER_SIDE},
+        'hi_climb': {'max_iters': C.HI_CLIMB_ITERS, 'init_step': C.HI_CLIMB_STEP,
+                     'early_stop': '只冻结被 K 硬界夹住的点（结果与旧 12 轮逐位相同）'},
         'wood_strength': L.WOOD_F_STRENGTH,
-        'tac_max_note': 'TAC 映射在 build_cyl 内，端点见 SKILL §4',
+        'tac_map': '平滑后按 P95 把 (tac_base, P95) 线性映射到 (tac_base, tac_top)',
     }
 
 
