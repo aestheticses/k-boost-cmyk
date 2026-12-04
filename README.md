@@ -4,6 +4,34 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+## 和传统 GCR 有什么不同 ｜ How it differs from GCR
+
+传统 GCR（Gray Component Replacement）是在**已有 ICC profile 上改写黑版曲线**：用一条黑版生成曲线（起始点、黑版宽度、UCR/GCR 强度）把 CMY 的等量灰成分换成 K，产出一个 device link profile 或改写后的 profile。整张图共用同一条曲线，颜色能否保持不变取决于 profile 的渲染意图和那条曲线的精度。
+
+Traditional GCR rewrites the **black curve on top of an existing ICC profile**: one black-generation curve (start point, black width, UCR/GCR strength) swaps the equal-CMY grey component for K, producing a device link or a modified profile. The whole image shares that single curve, and whether colour is preserved depends on the profile's rendering intent and how good that curve is.
+
+本工具不复用这条思路：它**从 Lab 直接求解到 CMYK**，把结果存成一张独立的 **Lab→CMYK 查找表**——不改 ICC，也不生成 device link。
+
+This tool does not take that route: it **solves Lab→CMYK directly** and stores the result as a standalone **Lab→CMYK lookup table** — no ICC modification, no device link.
+
+| | 传统 GCR / device link | 本工具 |
+|---|---|---|
+| 载体 ｜ Carrier | device link profile（CMYK→CMYK 四维变换），依附在 profile 上 | 独立 LUT 文件（`lut_cyl_lo.npz` / `lut_cyl_hi.npz`），与 ICC 解耦 |
+| 网格 ｜ Grid | ICC 的 B2A 表，常见 17³~33³，坐标是**均匀 Lab 立方体** | **柱坐标 120 × 65 × 120 = 936,000 格点**，`C_rel = C*/Cmax(L,h)`，h 轴按色域等弧长分档 |
+| K 怎么定 ｜ How K is chosen | 一条**全局黑版曲线**（K 只随 L 或灰度成分变化） | **每个格点单独求解**：ΔE ≤ 容差的解里，lo 取 TAC 最小、hi 取回读彩度最大 |
+| 保色依据 ｜ Colour guarantee | profile 渲染意图 + 曲线近似 | **逐格点 ΔE 约束**；同族 CMYK 源还有逐像素 ΔE 熔断（超标回退原分色） |
+| 局部保护 ｜ Local guards | 基本没有（只能手工把曲线分段） | 木色区降 K、极浅灰掺 CMY、中性灰补 K、V 判据纯 K 保护 |
+| 平滑 ｜ Smoothing | profile 自带，或没有 | 两步平滑（平滑 K → 用平滑 K 重解 CMY → 平滑 CMY），消除 K 台阶 |
+| 换印刷条件 ｜ Change condition | 重做 device link | 用新 ICC 重新构建 LUT（约 12 分钟） |
+
+**LUT 形态为什么重要**：均匀 Lab 立方体把大量格点浪费在色域外（尤其深暗部和高饱和端），而柱坐标把 `C_rel` 归一化到该 `(L,h)` 的色域边界，**格点几乎都落在实际用得到的位置**（本工具网格约 94.5% 落在色域内）；h 轴又按色域弧长分档，避免某些色相区间格点过剩、另一些不足。格点更密 + 落点更准，是「保色精度」和「K 分配自由度」能同时成立的前提。
+
+**Why the grid shape matters**: a uniform Lab cube wastes many nodes outside the gamut (deep shadows, saturated edges), while cylindrical coordinates normalise `C_rel` to the gamut boundary at each `(L,h)`, so **almost every node lands where it is actually used** (~94.5% of this tool's grid is in-gamut); binning the hue axis by equal gamut arc length avoids over- or under-sampling particular hue sectors. Denser, better-placed nodes are what let "colour accuracy" and "K-allocation freedom" hold at the same time.
+
+**直观差别**：GCR 是「整张图换一条 K 曲线」，同一色相在亮部、暗部、饱和区都按同一条规则走；本工具是「**每个颜色点各自决定用多少 K**」——所以木色可以少 K 保住青版、极浅灰可以掺少量 CMY 防跳阶、暗部可以多 K 省墨，而每个点仍被 ΔE 约束着。
+
+**The practical difference**: GCR swaps one K curve for the whole image, so one hue follows one rule in highlights, shadows and saturated areas. This tool decides K **per colour point** — wood tones can keep more cyan, light greys can take a small CMY cushion against banding, shadows can take more K — with every point still bound by a ΔE constraint.
+
 ## 两个版本 ｜ Two editions
 
 **当前分支是 Skill 版**（`skill`）：DeepSeek Harness 技能包格式。把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调 `cli/` 与 `scripts/`。
