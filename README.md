@@ -4,13 +4,27 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+九图对比：上排是图像效果（两张 CMYK 都用**绝对比色**转回 RGB 以便公平对比）；中排是原图灰度与两张 K 版（**K 值越大显示越黑**）；下排是原图 B 通道与两张青版（**青墨越多显示越黑**）——本工具把青版换成黑版的效果一眼可见。标准转换 = 相对比色、无黑场补偿。
+
+Nine-panel comparison: the top row is the rendered result (both CMYK images converted back to RGB with **absolute colorimetric** for a fair comparison); the middle row is the original's grey plus the two K plates (**larger K renders darker**); the bottom row is the original's B channel plus the two C plates (**more cyan ink renders darker**) — the swap of cyan for black is visible at a glance. "Standard" means relative colorimetric, no black point compensation.
+
+![标准转换 vs 本工具转换（九图对比）](docs/images/plates-compare.png)
+
 ![GUI](docs/images/gui.png)
 
 ## 适用场景 ｜ When to use it
 
-产品目录 / 室内场景照要上 CMYK 印刷机，印厂要求更低的总墨量，而客户要求「颜色别变」；灰白背景多的图（白墙、浅灰底板）最容易被高 GCR 搞得发脏、跳阶，本工具重点处理这块。
+产品目录 / 室内场景照要上 CMYK 印刷机，典型触发条件：
 
-Product catalogues and interior shots going to a CMYK press, where the print shop asks for lower total ink and the client asks you not to change the colour. Images with lots of grey/white background (walls, light-grey panels) most easily go dirty or band under aggressive GCR — that is what this tool is tuned for.
+- **印厂要求更低的总墨量**：省墨、干燥更快、减少蹭脏与过底
+- **印厂的灰平衡不准**：C/M/Y 三色叠印出的灰本来就很脆弱（网点扩大、套印误差、油墨偏色任一都会让灰发花发偏）；改成「K 为主 + 少量 CMY 修正」后灰部只依赖一个黑版，稳定得多——这是很多印厂自己会提的方案，本工具把它自动化并保住 Lab
+- **客户要求「颜色别变」**：灰白背景多的图（白墙、浅灰底板）最容易被高 GCR 搞得发脏、跳阶，本工具重点处理这块
+
+Product catalogues and interior shots going to a CMYK press, typical triggers:
+
+- **The print shop wants lower total ink**: saves ink, dries faster, less set-off and blocking
+- **The press has poor grey balance**: a grey built from C+M+Y is fragile — dot gain, register error or ink drift alone will make it mottle or shift. With a mostly-K grey plus a small CMY trim, the grey depends on one plate and is far more stable. Print shops often ask for this; this tool automates it while holding Lab
+- **The client asks you not to change the colour**: images with lots of grey/white background (walls, light-grey panels) most easily go dirty or band under aggressive GCR — that is what this tool is tuned for
 
 ## 它不是什么 ｜ What it is not
 
@@ -31,9 +45,9 @@ RGB ──▶ 暗部提亮（RGB 域加性鼓包）──▶ 16bit 加噪 ──
      ──▶ 图级分流 ──▶ 台阶软化（8bit 高低频分频软阈值）──▶ LUT 查表 ──▶ CMYK
 ```
 
-先在 RGB 域做「按图定锚点」的暗部提亮（三通道加同一个增量，色相不动），再在 16bit 域加噪、转 Lab；分流后做台阶软化（**只对 RGB 源**，把 1 级灰度台阶摊成斜坡），然后查表。V 判据与木色/浅灰保护在这里不参与（RGB 源没有原 CMYK 可保护）。
+先在 RGB 域做「按图定锚点」的暗部提亮（三通道加同一个增量，色相不动），再在 16bit 域加噪、转 Lab；分流后做台阶软化（**只对 RGB 源**，把 1 级灰度台阶摊成斜坡），然后查表。这里的 V 判据不参与（RGB 源没有原 CMYK 可保护）；木色保护 / 极浅灰掺 CMY 是**构建期已经写进 LUT** 的，对所有源都生效。
 
-Shadow lift is applied in RGB space first (the same additive bump on all three channels, so hue stays put), then noise is added in 16-bit before the A2B conversion; after routing, 8-bit step softening runs (**RGB sources only**, turning 1-level steps into ramps) and the LUT is sampled. The V-criterion and wood/light-grey guards do not apply here — an RGB source has no original CMYK to protect.
+Shadow lift is applied in RGB space first (the same additive bump on all three channels, so hue stays put), then noise is added in 16-bit before the A2B conversion; after routing, 8-bit step softening runs (**RGB sources only**, turning 1-level steps into ramps) and the LUT is sampled. The V-criterion does not participate here — an RGB source has no original CMYK to protect. The wood-tone guard and light-grey CMY blend are **baked into the LUT at build time** and therefore apply to every source.
 
 **② CMYK 源 · 同族 / CMYK source, same family**（源 ICC 与目标 ICC 的 A2B 中位差 < 1.0 / A2B median delta < 1.0）
 
@@ -65,13 +79,33 @@ Both CMYK routes (② and ③) then pass through **V-criterion pure-K protection
 
 **这是图级分流**：整张图走同一条 LUT，LUT 内部再按每个像素的 `(L, C_rel, h)` 查表决定 K/CMY 组合，不是逐区域切换。lo/hi 描述的是「整图的取舍取向」，不是「图的某个区域」。
 
-**This is per-image routing**: the whole image goes through a single LUT; inside the LUT every pixel is looked up by its `(L, C_rel, h)` to decide the K/CMY split. It is not switched per region. "lo/lo" describes the trade-off taken for the *whole image*, not a region of it.
+**This is per-image routing**: the whole image goes through a single LUT; inside the LUT every pixel is looked up by its `(L, C_rel, h)` to decide the K/CMY split. It is not switched per region. "lo/hi" describes the trade-off taken for the *whole image*, not a region of it.
 
 **LUT 本身 / The LUTs**
 
-柱坐标 `(L, C_rel, h)` 网格（120 × 65 × 120），由目标 ICC 的 B2A 表 + K 选择求解器构建，再做两步平滑消除 K 台阶（先平滑 K → 用平滑 K 重解 CMY → 再轻平滑 CMY）。C_rel = C\* / Cmax(L,h) 是「相对色域饱和度」，超过 1.0 的部分由 5 档外扩格点兜住超色域像素。
+柱坐标 `(L, C_rel, h)` 网格（120 × 65 × 120）。构建流程（伪代码，省略实现细节）：
 
-Cylindrical `(L, C_rel, h)` grids (120 × 65 × 120), built from the target ICC's B2A table plus a K-selection solver, then smoothed twice to kill K stair-steps (smooth K → re-solve CMY with the smoothed K → lightly smooth CMY). `C_rel = C*/Cmax(L,h)` is saturation relative to the gamut boundary; the 1.0–1.2 band has 5 extra lattice steps for out-of-gamut pixels.
+Cylindrical `(L, C_rel, h)` grids (120 × 65 × 120). Build procedure (pseudocode, implementation details omitted):
+
+```text
+BUILD_LUT(target_ICC, which = lo | hi)
+
+  # 网格：按目标 ICC 的色域边界铺柱坐标格点
+  lab = 柱坐标网格(L, C_rel, h)              # 120 × 65 × 120
+
+  # 选 K —— 两条路径的核心差异
+  if which == lo:  k = 扫描(ΔE 达标解里 TAC 最小)
+  else:            k = 爬山(以 lo 的 K 为基准，评分 S 最小，色相优先)
+
+  # 局部保护：中性灰补 K、木色保护降 K（逐点 ΔE 兜底）
+
+  # TAC 封顶：只压超标的最高的 5%（缩 CMY，K 不动）
+
+  # 两步平滑：平滑 K → 用平滑 K 重解 CMY → 平滑 CMY
+
+  # 存盘：lut_cyl_{lo|hi}.npz（uint16）+ meta.json
+  #       meta.json 记 ICC 指纹 / TAC·K 上限 / 全部参数
+```
 
 **输出 / Output**
 
