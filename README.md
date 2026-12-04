@@ -4,6 +4,7 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+
 ## 和传统 GCR 有什么不同 ｜ How it differs from GCR
 
 传统 GCR（Gray Component Replacement）是在**已有 ICC profile 上改写黑版曲线**：用一条黑版生成曲线（起始点、黑版宽度、UCR/GCR 强度）把 CMY 的等量灰成分换成 K，产出一个 device link profile 或改写后的 profile。整张图共用同一条曲线，颜色能否保持不变取决于 profile 的渲染意图和那条曲线的精度。
@@ -32,6 +33,7 @@ This tool does not take that route: it **solves Lab→CMYK directly** and stores
 
 **The practical difference**: GCR swaps one K curve for the whole image, so one hue follows one rule in highlights, shadows and saturated areas. This tool decides K **per colour point** — wood tones can keep more cyan, light greys can take a small CMY cushion against banding, shadows can take more K — with every point still bound by a ΔE constraint.
 
+
 ## 两个版本 ｜ Two editions
 
 **当前分支是 Skill 版**（`skill`）：DeepSeek Harness 技能包格式。把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调 `cli/` 与 `scripts/`。
@@ -53,6 +55,7 @@ Nine-panel comparison: the top row is the rendered result (both CMYK images conv
 
 ![GUI](docs/images/gui.png)
 
+
 ## 适用场景 ｜ When to use it
 
 产品目录 / 室内场景照要上 CMYK 印刷机，典型触发条件：
@@ -67,11 +70,13 @@ Product catalogues and interior shots going to a CMYK press, typical triggers:
 - **The press has poor grey balance**: a grey built from C+M+Y is fragile — dot gain, register error or ink drift alone will make it mottle or shift. With a mostly-K grey plus a small CMY trim, the grey depends on one plate and is far more stable. Print shops often ask for this; this tool automates it while holding Lab
 - **The client asks you not to change the colour**: images with lots of grey/white background (walls, light-grey panels) most easily go dirty or band under aggressive GCR — that is what this tool is tuned for
 
+
 ## 它不是什么 ｜ What it is not
 
 不是通用色彩管理替代品，只做一件事：按你提供的目标 ICC 做保色增黑分色；**不附带 ICC，也不附带 LUT**（LUT 用你自己的 ICC 现场构建一次，约 12 分钟）；不承诺「绝对正确」的 GCR，双路径参数是针对产品/场景摄影调的，不适合艺术画稿和专色作业。
 
 Not a general colour-management replacement — it does one job: K-boost separation against the target ICC **you** supply. It ships **no ICC profile and no LUT** (you build the LUT once from your own profile, ~12 min). It makes no claim of being a perfect GCR engine: the two-path tuning targets product/interior photography, not fine-art or spot-colour work.
+
 
 ## 原理 ｜ How it works
 
@@ -173,6 +178,7 @@ pip install torch           # 可选：GPU 加速 LUT 插值 / optional GPU acce
 
 Python 3.10+. The lcms2 runtime is bundled on Windows (`scripts/liblcms2-2.dll`).
 
+
 ## 三步上手 ｜ Quick start
 
 **1. 准备一个你有权使用的 CMYK 打印机 profile** —— Adobe/Corel 安装目录里通常有整套，或直接问印厂要他们实际印刷条件的 profile。必须是 CMYK 且带 B2A 表。
@@ -204,6 +210,7 @@ python gui/app.py     # 图形界面 / GUI
 
 Full details (where to find profiles, build times, when a rebuild is required): [docs/icc-workflow.md](docs/icc-workflow.md)
 
+
 ## 参数 ｜ Parameters
 
 共 22 个可调参数（主要 11 + 高级 11），每个都带中英双语物理意义；其中 `tac_max` / `k_max` 是**构建期参数**，改了必须重建 LUT。
@@ -212,6 +219,7 @@ Full details (where to find profiles, build times, when a rebuild is required): 
 
 - [docs/switches.zh.md](docs/switches.zh.md)
 - [docs/switches.en.md](docs/switches.en.md)
+
 
 ## 实测数据 ｜ Verified numbers
 
@@ -230,11 +238,13 @@ Japan Color 2001 Coated, standard flow (noise + dither + step softening all on):
 
 Building the same LUT twice gives **byte-identical output (md5 match)**. Building with a different profile (US Web Coated SWOP v2) also produces a healthy LUT (no NaN, K row-step p99 ≈ 0.028, TAC capped, sane boundaries); cross-condition ΔE is naturally larger.
 
+
 ## 许可 ｜ License
 
 **GPL-3.0-only**，见 [LICENSE](LICENSE)。第三方组件与「不附带 ICC/LUT」的说明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 **GPL-3.0-only**, see [LICENSE](LICENSE). Third-party components and the "no bundled ICC/LUT" policy are described in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 
 ## 状态 ｜ Status
 

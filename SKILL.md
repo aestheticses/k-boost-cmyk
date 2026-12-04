@@ -5,6 +5,7 @@ description: 提黑保色转 CMYK —— 按指定印刷条件（用户自备 IC
 
 # 提黑保色转 CMYK
 
+
 ## 0. 一句话
 
 把图片按**目标 CMYK 印刷条件**重新分色：颜色（Lab）基本不变，CMY 大量换成 K —— 总墨量下降、省墨、干燥更快，灰白区不再靠 CMY 三色叠印（灰平衡更稳），暗部黑更扎实。
@@ -12,6 +13,7 @@ description: 提黑保色转 CMYK —— 按指定印刷条件（用户自备 IC
 **不附带 ICC，也不附带 LUT。** 本技能第一步永远是「用用户自己的 ICC 构建 LUT」。
 
 ---
+
 
 ## 1. 首次准备（必须，一次性）
 
@@ -50,6 +52,7 @@ python cli/build_lut.py --icc "C:/Profiles/JapanColor2001Coated.icc" --out luts/
 只建一条路时 `--which lo|hi`（hi 依赖 lo，必须已有 lo）。
 
 ---
+
 
 ## 2. 转换
 
@@ -90,6 +93,7 @@ python cli/run.py --out 输出目录 --lut-dir luts/japan2001 \
 
 ---
 
+
 ## 3. 算法要点（判断异常时用）
 
 **三条路线**（按源文件类型）：
@@ -107,6 +111,7 @@ python cli/run.py --out 输出目录 --lut-dir luts/japan2001 \
 
 ---
 
+
 ## 4. 什么时候必须重建 LUT
 
 以下参数**写进 LUT**，改了必须重建（`lut_hash` 变化）：
@@ -120,6 +125,7 @@ python cli/run.py --out 输出目录 --lut-dir luts/japan2001 \
 **换 ICC 必须换 LUT** —— LUT 是按某个 ICC 算出来的分色表，不能跨 ICC 复用（meta.json 的 md5 可核对）。
 
 ---
+
 
 ## 5. 典型调用
 
@@ -146,6 +152,7 @@ python cli/run.py --out ./out --lut-dir luts/japan2001 --config ./out/run_config
 
 ---
 
+
 ## 6. 常见坑
 
 1. **拿 RGB profile 当目标** → 校验阶段就该失败；目标必须是 CMYK + 有 B2A。
@@ -159,6 +166,7 @@ python cli/run.py --out ./out --lut-dir luts/japan2001 --config ./out/run_config
 
 ---
 
+
 ## 7. 验收（怎么判断结果正常）
 
 - 标准样本（Japan Color 条件、RGB 源）实测 ΔE 均值 **0.2~4.3**，p95 通常 < 1
@@ -168,6 +176,7 @@ python cli/run.py --out ./out --lut-dir luts/japan2001 --config ./out/run_config
 - 若 ΔE 异常偏高：先查 ICC 是否选错、TAC/K 是否设过低、LUT 是否与 ICC 匹配
 
 ---
+
 
 ## 8. 文件说明
 
