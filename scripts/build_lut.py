@@ -38,30 +38,53 @@ def _md5(path):
     return h.hexdigest()
 
 
-def _params_snapshot():
+def _params_snapshot(cfg=None):
     """参与 LUT 内容的关键参数（写进 meta.json，便于复现与比对）。
 
-    v5.13ac：旧版这里写 lut_cmyk 的 SCAN_STEP/HI_SCAN_STEP，与实际构建用的 lo
-    全扫 1% / hi 爬山 1%·K_lo 都不符；现在只写 lut_cyl 实际生效的参数。
+    v1.3.2：构建期参数已接线。cfg 给出时记录 cfg 里实际生效的值（含 lut_hash），
+    不给时记录模块常量（旧行为）。
     """
     import lut_cyl as C
     import lut_cmyk as L
+    if cfg is None:
+        smooth_lo = {k: list(v) for k, v in C.SMOOTH_LO.items()}
+        smooth_hi = {k: list(v) for k, v in C.SMOOTH_HI.items()}
+        de_tol = L.DE_TOL
+        wood = {'enable': L.WOOD_F_ENABLE, 'strength': L.WOOD_F_STRENGTH}
+        light_gray = {'enable': True, 'strength': L.K_DIP_A}
+        lut_smooth = True
+        lut_hash = None
+    else:
+        smooth_lo = {'K': list(cfg.smooth_lo_k), 'CMY': list(cfg.smooth_lo_cmy)}
+        smooth_hi = {'K1': list(cfg.smooth_hi_k), 'CMY1': list(cfg.smooth_hi_cmy)}
+        de_tol = float(cfg.de_tol)
+        wood = {'enable': bool(cfg.wood_guard),
+                'strength': float(cfg.wood_guard_strength)}
+        light_gray = {'enable': bool(cfg.light_gray_guard),
+                      'strength': float(cfg.light_gray_strength)}
+        lut_smooth = bool(cfg.lut_smooth)
+        try:
+            lut_hash = cfg.lut_hash()
+        except Exception:
+            lut_hash = None
     return {
         'grid': {'nL': C.N_L, 'nC_in': C.N_C_IN, 'nC_out': C.N_C_OUT, 'nH': C.N_H,
                  'C_Q': C.C_Q, 'C_MAX_OUT': C.C_MAX_OUT},
-        'smooth_lo': {k: list(v) for k, v in C.SMOOTH_LO.items()},
-        'smooth_hi': {k: list(v) for k, v in C.SMOOTH_HI.items()},
-        'k_max': L.K_MAX, 'de_tol': L.DE_TOL,
+        'smooth_lo': smooth_lo,
+        'smooth_hi': smooth_hi,
+        'lut_smooth': lut_smooth,
+        'k_max': L.K_MAX, 'de_tol': de_tol,
+        'wood': wood, 'light_gray': light_gray,
         'lo_scan': {'coarse_step': C.LO_SCAN_COARSE, 'fine_step': C.LO_SCAN_FINE,
                     'fine_per_side': C.LO_FINE_PER_SIDE},
         'hi_climb': {'max_iters': C.HI_CLIMB_ITERS, 'init_step': C.HI_CLIMB_STEP,
                      'early_stop': '只冻结被 K 硬界夹住的点（结果与旧 12 轮逐位相同）'},
-        'wood_strength': L.WOOD_F_STRENGTH,
+        'config_lut_hash': lut_hash,
         'tac_map': '平滑后按 P95 把 (tac_base, P95) 线性映射到 (tac_base, tac_top)',
     }
 
 
-def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None):
+def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cfg=None):
     import icc_tools
     ok, msgs = icc_tools.validate(icc_path)
     for m in msgs:
@@ -117,7 +140,7 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None):
         print('[2/3] 构建 lo LUT（强增黑）…', flush=True)
         lut_cyl.build_cyl('lo', kb=kb, out_path=lo_path, verbose=verbose,
                           tac_base=tac_base / 100.0, tac_top=tac / 100.0,
-                          k_max=kmax / 100.0)
+                          k_max=kmax / 100.0, cfg=cfg)
         times['lo_s'] = round(time.time() - t, 1)
         print('      完成 %.1f 分钟 → %s' % (times['lo_s'] / 60.0, lo_path), flush=True)
     else:
@@ -129,7 +152,7 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None):
         print('[3/3] 构建 hi LUT（彩度优先，读 lo 的 K）…', flush=True)
         lut_cyl.build_cyl('hi', kb=kb, out_path=hi_path, lo_path=lo_path, verbose=verbose,
                           tac_base=tac_base / 100.0, tac_top=tac / 100.0,
-                          k_max=kmax / 100.0)
+                          k_max=kmax / 100.0, cfg=cfg)
         times['hi_s'] = round(time.time() - t, 1)
         print('      完成 %.1f 分钟 → %s' % (times['hi_s'] / 60.0, hi_path), flush=True)
 
@@ -146,7 +169,7 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None):
             'recommended': {'tac_pct': rec_tac, 'k_max_pct': rec_kmax, 'reason': rec_reason},
             'manual_override': manual,
         },
-        'params': _params_snapshot(),
+        'params': _params_snapshot(cfg),
         'files': {},
         'timing_s': times,
         'total_s': total,
@@ -175,9 +198,16 @@ def main():
                     help='TAC 上限（百分数，如 300）。不给则按 ICC 自动推荐')
     ap.add_argument('--kmax', type=float, default=None,
                     help='K 硬上限（百分数，如 90）。不给则按 ICC 自动推荐')
+    ap.add_argument('--config', default=None,
+                    help='参数 JSON（config.to_dict() 或 run_config.json）：构建期参数从中读取')
     ap.add_argument('--quiet', action='store_true', help='少打印')
     a = ap.parse_args()
-    build(a.icc, a.out, a.which, verbose=not a.quiet, tac=a.tac, kmax=a.kmax)
+    cfg = None
+    if a.config:
+        import config as _cfgmod
+        cfg = _cfgmod.BoostConfig.from_json(a.config)
+        print('参数文件：%s（lut_hash %s）' % (a.config, cfg.lut_hash()), flush=True)
+    build(a.icc, a.out, a.which, verbose=not a.quiet, tac=a.tac, kmax=a.kmax, cfg=cfg)
     return 0
 
 

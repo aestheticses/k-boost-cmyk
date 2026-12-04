@@ -202,12 +202,19 @@ def _sample_lut_k(path, lab):
     return c0 * ifl + c1 * fL
 
 
-def _k_cap(kb, L):
+def _k_cap(kb, L, enabled=True, strength=None):
     """浅灰区的 K 上限。L*<73 时等于纯K反解（无影响）；73→79 平滑开门；
-    峰值在 85 处把 K 上限压到 k_pure×0.70，迫使 CMY 补位；两端连续无跳变。"""
+    峰值在 85 处把 K 上限压到 k_pure×(1−A)，迫使 CMY 补位；两端连续无跳变。
+
+    enabled=False：不压 K（极浅灰保持纯 K，对应 light_gray_guard=False）
+    strength：鼓包深度 A；None 用模块常量 K_DIP_A（0.30），对应 light_gray_strength
+    """
+    if not enabled:
+        return np.minimum(kb.k_pure_of_L(L), K_MAX)
+    a = K_DIP_A if strength is None else float(strength)
     g = np.clip((L - K_DIP_L0) / K_DIP_GATE, 0.0, 1.0)
     g = g * g * (3.0 - 2.0 * g)
-    bump = K_DIP_A * np.exp(-((L - K_DIP_MU) / K_DIP_SIG) ** 2) * g
+    bump = a * np.exp(-((L - K_DIP_MU) / K_DIP_SIG) ** 2) * g
     return np.minimum(kb.k_pure_of_L(L) * (1.0 - bump), K_MAX)
 
 

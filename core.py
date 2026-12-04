@@ -21,6 +21,92 @@ import numpy as np
 from PIL import Image, ImageOps
 Image.MAX_IMAGE_PIXELS = None
 
+
+# ---- 个人版 GPU exe 支持（v1.3.1-gpu）----
+# 发布版 exe 不打包 torch（torch + CUDA 约 4.36 GB）。个人版用同一个瘦 exe（~40 MB），
+# 运行时借用**本机 Python** 的 torch：PyInstaller 打进来的 Python 与构建机同版本（3.12），
+# torch 的 C 扩展 ABI 匹配，CUDA DLL 从 torch\\lib 挂进进程。找不到外部 torch 时
+# 静默回退纯 CPU，行为与发布版完全一致（发布版也是这么跑的）。
+def _inject_external_torch():
+    """frozen 时尝试从本机 site-packages 加载 torch；返回找到的路径或 None。"""
+    if not getattr(sys, 'frozen', False) or 'torch' in sys.modules:
+        return None
+    try:
+        import torch  # noqa: F401
+        return 'bundled'
+    except Exception:
+        pass
+    cands = []
+    env = os.environ.get('KBOOST_TORCH_SITE')
+    if env:
+        cands.append(env)
+    up = os.environ.get('USERPROFILE') or os.path.expanduser('~')
+    dsh = os.path.join(up, '.dsh', 'dsh-runtimes')
+    if os.path.isdir(dsh):
+        try:
+            for name in sorted(os.listdir(dsh)):
+                cands.append(os.path.join(dsh, name, 'dependencies', 'python',
+                                          'Lib', 'site-packages'))
+        except Exception:
+            pass
+    for base in (os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'Python'),
+                 os.environ.get('PROGRAMFILES', ''), 'C:\\'):
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            for name in sorted(os.listdir(base)):
+                if name.lower().startswith('python3'):
+                    cands.append(os.path.join(base, name, 'Lib', 'site-packages'))
+        except Exception:
+            pass
+    for sp in cands:
+        try:
+            if not os.path.isfile(os.path.join(sp, 'torch', '__init__.py')):
+                continue
+            lib = os.path.join(sp, 'torch', 'lib')
+            if os.path.isdir(lib):
+                os.environ['PATH'] = lib + os.pathsep + os.environ.get('PATH', '')
+                try:
+                    os.add_dll_directory(lib)
+                except Exception:
+                    pass
+            if sp not in sys.path:
+                sys.path.append(sp)
+            import torch  # noqa: F401
+            return sp
+        except Exception:
+            continue
+    return None
+
+
+_TORCH_SITE = _inject_external_torch()
+if getattr(sys, 'frozen', False):
+    # 自检日志：个人版 exe 启动时会写一行，用来确认到底加载了哪个 torch / 哪个 device
+    try:
+        try:
+            import torch as _t
+            _dev, _detail = 'cpu', ''
+            if _t.cuda.is_available():
+                try:
+                    # 真初始化一次 CUDA（只看 is_available() 不能证明 cuBLAS/cuDNN 能加载）
+                    _x = _t.zeros(8, device='cuda')
+                    _s = (_x + 2).sum().item()
+                    _dev = 'cuda'
+                    _detail = ' [%s ok sum=%s]' % (_t.cuda.get_device_name(0), _s)
+                except Exception as _ce:
+                    _dev = 'cuda-avail-init-failed'
+                    _detail = ' [%r]' % (_ce,)
+            _msg = 'frozen=1 site=%r torch=%s device=%s%s' % (
+                _TORCH_SITE, _t.__version__, _dev, _detail)
+        except Exception as _e:
+            _msg = 'frozen=1 site=%r torch import failed: %r' % (_TORCH_SITE, _e)
+        with open(os.path.join(tempfile.gettempdir(), 'kboost_gpu_probe.txt'),
+                  'a', encoding='utf-8') as _fh:
+            _fh.write(_msg + '\n')
+    except Exception:
+        pass
+
+
 from lcms16 import (LCMS, TYPE_CMYK16, TYPE_LAB16, lab16_to_float, float_to_cmyk16)
 from kboost import KBooster, SRGB_PATH
 import pipeline as bf
