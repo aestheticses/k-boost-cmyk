@@ -38,9 +38,9 @@ This tool does not take that route: it **solves Lab→CMYK directly** and stores
 
 ## 两个版本 ｜ Two editions
 
-**当前分支是 Skill 版**（`skill`）：DeepSeek Harness 技能包格式。把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调 `cli/` 与 `scripts/`。
+**当前分支是 Skill 版**（`skill`）：DeepSeek Harness 技能包格式。把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调 `cli/` 与 `scripts/`。**Skill 版（源码运行）可以用 GPU 加速**：装 torch 即启用，LUT 插值与台阶软化走 GPU，大图明显更快（详见「安装」）。
 
-**This branch is the Skill edition** (`skill`): a DeepSeek Harness skill package. Drop the folder into `~/.dsh/skills/k-boost-cmyk/`, then ask the agent to "K-boost these images"; it follows `SKILL.md` and drives `cli/` + `scripts/` for you.
+**This branch is the Skill edition** (`skill`): a DeepSeek Harness skill package. Drop the folder into `~/.dsh/skills/k-boost-cmyk/`, then ask the agent to "K-boost these images"; it follows `SKILL.md` and drives `cli/` + `scripts/` for you. **The Skill edition (running from source) supports GPU acceleration**: install torch and LUT interpolation plus step softening run on GPU — a big win on large images (see Install).
 
 **源码版**（`main` 分支）：面向自己跑程序的用户 —— 命令行 + GUI 图形界面，可以自己打包 Windows exe（Release 里也有现成 exe 可下）。
 
@@ -183,6 +183,10 @@ pip install torch           # 可选：GPU 加速 LUT 插值 / optional GPU acce
 ```
 
 Python 3.10+. The lcms2 runtime is bundled on Windows (`scripts/liblcms2-2.dll`).
+
+**GPU 加速（仅源码，exe 不含）**：装上 torch 即自动启用 —— LUT 三线性插值走 GPU（CUDA / ROCm / Intel XPU / 华为 NPU 自动探测），台阶软化也走 GPU，其他阶段（A2B、lcms、抖动）仍是 CPU。**≥4 MP 的图走 GPU，小图自动回退 numpy**（省掉启动开销）；没装 torch 或设 `KBOOST_NO_GPU=1` 时全程 CPU，结果完全一致（12.8 MP 实测最大差异 1.2e-7，量化后仅 3 个码值差 1）。12.8 MP 单张全流程：CPU 约 14.7 s → GPU 约 6.8 s。**Release 里的 exe 是纯 CPU 版**（带 torch 会让体积从 39 MB 涨到 4.36 GB）。
+
+**GPU acceleration (source only — the prebuilt exe is CPU-only)**: installing torch enables it automatically — LUT trilinear interpolation and step softening run on GPU (CUDA / ROCm / Intel XPU / Huawei NPU are auto-detected); other stages (A2B, lcms, dithering) stay on CPU. **Images ≥4 MP use the GPU; smaller ones fall back to numpy** to avoid launch overhead. Without torch, or with `KBOOST_NO_GPU=1`, everything runs on CPU with identical results (measured max difference 1.2e-7 on 12.8 MP; only 3 code values differ by 1 after quantisation). 12.8 MP end-to-end: ~14.7 s on CPU → ~6.8 s with GPU. **The exe in Releases is CPU-only** (bundling torch would take it from 39 MB to 4.36 GB).
 
 <br>
 

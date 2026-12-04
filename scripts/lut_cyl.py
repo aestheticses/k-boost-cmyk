@@ -448,6 +448,7 @@ class CylLut:
         self.nL, self.nC, self.nH = len(self.Lg), len(self.Cg), len(self.hg)
         self.flat = np.ascontiguousarray(self.lut.reshape(-1, 4))
         self._kb = kb
+        self._gpu = None            # None=未探测；False=不可用；dict=GPU 资源
         self._build_tables()
 
     def _build_tables(self):
@@ -487,7 +488,117 @@ class CylLut:
             self._kb = core._get_kb(None)
         return self._kb
 
+    # ---------- 插值（v5.14：GPU 优先，numpy 回退）----------
+    GPU_MIN_PIXELS = 4_000_000      # 小于 4MP 走 numpy（GPU 启动开销不划算）
+    GPU_MAX_CHUNK = 4_000_000       # 单块上限，控制显存峰值
+
+    def _gpu_ready(self):
+        """懒加载 GPU 资源；不可用返回 None（并缓存 False 不再重试）。"""
+        if self._gpu is not None:
+            return self._gpu or None
+        self._gpu = False
+        try:
+            import lut_backend
+            if lut_backend.FORCE_CPU:
+                return None
+            torch, dev = lut_backend.pick_device()
+            if torch is None or dev is None:
+                return None
+            kb = self.kb
+            self._gpu = dict(
+                torch=torch, dev=dev,
+                lut=torch.from_numpy(self.flat).to(dev),
+                c_tab0=torch.from_numpy(self._c_tab0.astype(np.int64)).to(dev),
+                c_tabf=torch.from_numpy(self._c_tabf).to(dev),
+                h_i0=torch.from_numpy(self._h_i0.astype(np.int64)).to(dev),
+                h_i1=torch.from_numpy(self._h_i1.astype(np.int64)).to(dev),
+                h_fr=torch.from_numpy(self._h_fr).to(dev),
+                cmax=torch.from_numpy(np.ascontiguousarray(kb._cmax)).to(dev),
+                cmax_Lg0=float(kb._cmax_Lg[0]), cmax_nL=int(len(kb._cmax_Lg)),
+                cmax_hg0=float(kb._cmax_hg[0]), cmax_nH=int(len(kb._cmax_hg)),
+            )
+            return self._gpu
+        except Exception:
+            self._gpu = False
+            return None
+
+    def _cmax_gpu(self, lab, g):
+        """Cmax(L,h) 的双线性插值（GPU 版，与 KBooster._cmax_at 数值一致）。"""
+        torch = g['torch']
+        L, a, b = lab[:, 0], lab[:, 1], lab[:, 2]
+        h = torch.remainder(torch.rad2deg(torch.atan2(b, a)) + 360.0, 360.0)
+        li = torch.clamp((L - g['cmax_Lg0']) / 2.0, 0.0, g['cmax_nL'] - 1.001)
+        hj = torch.clamp((h - g['cmax_hg0']) / 6.0, 0.0, g['cmax_nH'] - 1.001)
+        l0 = torch.floor(li).long()
+        l1 = torch.clamp(l0 + 1, max=g['cmax_nL'] - 1)
+        h0 = torch.floor(hj).long()
+        h1 = torch.clamp(h0 + 1, max=g['cmax_nH'] - 1)
+        fl = li - l0.to(li.dtype)
+        fh = hj - h0.to(hj.dtype)
+        tab = g['cmax']
+        return (tab[l0, h0] * (1 - fl) * (1 - fh) + tab[l1, h0] * fl * (1 - fh) +
+                tab[l0, h1] * (1 - fl) * fh + tab[l1, h1] * fl * fh)
+
+    def _transform_gpu_chunk(self, lab, g):
+        torch = g['torch']
+        L, a, b = lab[:, 0], lab[:, 1], lab[:, 2]
+        C = torch.sqrt(a * a + b * b)
+        h = torch.remainder(torch.rad2deg(torch.atan2(b, a)) + 360.0, 360.0)
+        crel = torch.clamp(C / torch.clamp(self._cmax_gpu(lab, g), min=1e-6),
+                           0.0, self._c_max)
+        # L 索引
+        li = torch.clamp((L - self.Lg[0]) / (self.Lg[-1] - self.Lg[0]) * (self.nL - 1),
+                         0.0, self.nL - 1.001)
+        l0 = torch.floor(li).long()
+        l1 = torch.clamp(l0 + 1, max=self.nL - 1)
+        fl = li - l0.to(li.dtype)
+        # C 索引（查反解表）
+        nct = len(self._c_tab0)
+        ci = torch.clamp(crel / self._c_max * (nct - 1), 0.0, float(nct - 1)).long()
+        c0 = g['c_tab0'][ci]
+        c1 = torch.clamp(c0 + 1, max=self.nC - 1)
+        fc = g['c_tabf'][ci]
+        # h 索引（查逆映射表）
+        nhi = len(self._h_i0)
+        hi_ = torch.clamp((h * 10.0).long(), 0, nhi - 1)
+        i0 = g['h_i0'][hi_]
+        i1 = g['h_i1'][hi_]
+        fh = g['h_fr'][hi_]
+        # 8 点三线性
+        nH, nC = self.nH, self.nC
+        f = g['lut']
+        b00 = (l0 * nC + c0) * nH
+        b01 = (l0 * nC + c1) * nH
+        b10 = (l1 * nC + c0) * nH
+        b11 = (l1 * nC + c1) * nH
+        one_fh = (1.0 - fh)[:, None]
+        fh_ = fh[:, None]
+        one_fc = (1.0 - fc)[:, None]
+        fc_ = fc[:, None]
+        one_fl = (1.0 - fl)[:, None]
+        fl_ = fl[:, None]
+        c00 = f[b00 + i0] * one_fh + f[b00 + i1] * fh_
+        c01 = f[b01 + i0] * one_fh + f[b01 + i1] * fh_
+        c10 = f[b10 + i0] * one_fh + f[b10 + i1] * fh_
+        c11 = f[b11 + i0] * one_fh + f[b11 + i1] * fh_
+        r0 = c00 * one_fc + c01 * fc_
+        r1 = c10 * one_fc + c11 * fc_
+        return (r0 * one_fl + r1 * fl_).cpu().numpy()
+
     def transform(self, lab):
+        lab = np.asarray(lab)
+        if len(lab) >= self.GPU_MIN_PIXELS:
+            g = self._gpu_ready()
+            if g is not None:
+                out = np.empty((len(lab), 4), np.float32)
+                for s in range(0, len(lab), self.GPU_MAX_CHUNK):
+                    chunk = np.ascontiguousarray(lab[s:s + self.GPU_MAX_CHUNK], np.float64)
+                    t = g['torch'].from_numpy(chunk).to(g['dev'])
+                    out[s:s + len(chunk)] = self._transform_gpu_chunk(t, g)
+                return out
+        return self._transform_numpy(lab)
+
+    def _transform_numpy(self, lab):
         lab = np.asarray(lab, np.float64)
         kb = self.kb
         C = np.hypot(lab[:, 1], lab[:, 2])
@@ -533,3 +644,4 @@ if __name__ == '__main__':
     import sys
     which = sys.argv[1] if len(sys.argv) > 1 else 'lo'
     build_cyl(which)
+
