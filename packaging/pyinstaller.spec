@@ -24,7 +24,7 @@ binaries = [(S + 'liblcms2-2.dll', 'scripts')]
 hiddenimports = [
     'lcms16', 'kboost', 'pipeline', 'lut_cmyk', 'lut_cyl', 'lut_backend',
     'psdread', 'psdwrite', 'srgb_lab', 'icc_tools', 'build_lut',
-    'core', 'config',
+    'core', 'config', 'selftest',
 ]
 tmp_ret = collect_all('tkinterdnd2')
 datas += tmp_ret[0]
