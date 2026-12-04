@@ -100,7 +100,7 @@ python cli/run.py --out 输出目录 --lut-dir luts/japan2001 \
 
 **图级分流**：整张图走同一条 LUT（不是逐区域切换），判据 `colored = mean(C* > 5)`：
 
-- `colored > 0.475` → **hi LUT**（ΔE 达标解里回读彩度最大）
+- `colored > 0.475` → **hi LUT**（以 lo 的 K 为基准双向爬山，最小化 4 项加权评分 `S = 5·(Δh/10)² + 0.4·(ΔC/30)² + 0.5·(1−K)² + (ΔL/20)²`，色相权重最高）
 - 否则 → **lo LUT**（ΔE 达标解里 TAC 最小）
 
 **LUT**：柱坐标 `(L, C_rel, h)` 120 × 65 × 120；`C_rel = C*/Cmax(L,h)`。构建期做 K 求解（lo 扫描取 TAC 最小 / hi 双向爬山取评分最小）+ 中性灰补 K + 木色保护 + TAC 封顶（只压最高 5%）+ 两步平滑（平滑 K → 重解 CMY → 平滑 CMY）。

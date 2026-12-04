@@ -18,7 +18,7 @@ This tool does not take that route: it **solves Lab→CMYK directly** and stores
 |---|---|---|
 | 载体 ｜ Carrier | device link profile（CMYK→CMYK 四维变换），依附在 profile 上 | 独立 LUT 文件（`lut_cyl_lo.npz` / `lut_cyl_hi.npz`），与 ICC 解耦 |
 | 网格 ｜ Grid | ICC 的 B2A 表，常见 17³~33³，坐标是**均匀 Lab 立方体** | **柱坐标 120 × 65 × 120 = 936,000 格点**，`C_rel = C*/Cmax(L,h)`，h 轴按色域等弧长分档 |
-| K 怎么定 ｜ How K is chosen | 一条**全局黑版曲线**（K 只随 L 或灰度成分变化） | **每个格点单独求解**：ΔE ≤ 容差的解里，lo 取 TAC 最小、hi 取回读彩度最大 |
+| K 怎么定 ｜ How K is chosen | 一条**全局黑版曲线**（K 只随 L 或灰度成分变化） | **每个格点单独求解**：lo 在 ΔE ≤ 容差的解里取 TAC 最小；hi 以 lo 的 K 为基准**双向爬山**，最小化 4 项加权评分 S（色相权重最高） |
 | 保色依据 ｜ Colour guarantee | profile 渲染意图 + 曲线近似 | **逐格点 ΔE 约束**；同族 CMYK 源还有逐像素 ΔE 熔断（超标回退原分色） |
 | 局部保护 ｜ Local guards | 基本没有（只能手工把曲线分段） | 木色区降 K、极浅灰掺 CMY、中性灰补 K、V 判据纯 K 保护 |
 | 平滑 ｜ Smoothing | profile 自带，或没有 | 两步平滑（平滑 K → 用平滑 K 重解 CMY → 平滑 CMY），消除 K 台阶 |
@@ -115,8 +115,12 @@ Both CMYK routes (② and ③) then pass through **V-criterion pure-K protection
 
 `colored = mean(C* > 5)`（C\*≈5 是肉眼勉强能辨出颜色的门槛 / the threshold where colour becomes just perceptible）：
 
-- `colored > 0.475` → 高饱和图 → **hi LUT（彩度优先：ΔE 达标解里回读彩度最大）** / high-chroma image → hi LUT (among solutions within ΔE tolerance, keep the highest chroma)
-- 否则 → **lo LUT（强增黑：ΔE 达标解里 TAC 最小）** / otherwise → lo LUT (among solutions within ΔE tolerance, minimise TAC)
+- `colored > 0.475` → 高饱和图 → **hi LUT**（以 lo 的 K 为基准爬山，最小化 4 项加权评分 S，色相权重最高）/ high-chroma image → hi LUT (hill-climb around the lo K, minimising the weighted 4-term score S with hue weighted highest)
+- 否则 → **lo LUT**（强增黑：ΔE 达标解里 TAC 最小）/ otherwise → lo LUT (among solutions within ΔE tolerance, minimise TAC)
+
+hi 的评分 `S = 5·(Δh/10)² + 0.4·(ΔC/30)² + 0.5·(1−K)² + (ΔL/20)²`：**色相偏差权重 5.0（最高）**，其次「黑量越大越好」0.5，再是彩度偏差 0.4 与明度偏差 1.0——所以 hi 不是「彩度最高的解」，而是「几乎不偏色相的前提下尽量多上黑」。
+
+hi's score is `S = 5·(Δh/10)² + 0.4·(ΔC/30)² + 0.5·(1−K)² + (ΔL/20)²`: **hue error carries weight 5.0 (highest)**, then "more black is better" at 0.5, then chroma error 0.4 and lightness error 1.0. So hi does not pick "the most chromatic solution" — it picks a solution that stays on-hue while taking as much black as the score allows.
 
 **这是图级分流**：整张图走同一条 LUT，LUT 内部再按每个像素的 `(L, C_rel, h)` 查表决定 K/CMY 组合，不是逐区域切换。lo/hi 描述的是「整图的取舍取向」，不是「图的某个区域」。
 
