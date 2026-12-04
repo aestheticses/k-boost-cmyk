@@ -4,8 +4,10 @@
 两栏布局：左（输入 + 目标 ICC/LUT + 主要设置 ③）／右（输出 ④ + 说明 ⑤ + 高级设置 ⑥ 折叠）。
 本程序**不自带 LUT 与 ICC**：首次使用先选一个目标 CMYK profile 构建 LUT（约 12 分钟）。
 
-诚实标注：22 个可见参数里只有 8 个运行期生效；k_max/tac_max 只在「构建 LUT」对话框的
-TAC/K 输入框生效；其余 12 个构建期参数当前**未接线**（界面里标 ⚠，改它不改变 LUT/结果）。
+诚实标注：22 个可见参数里 8 个运行期生效；k_max/tac_max 在「构建 LUT」对话框的 TAC/K
+输入框生效；其余 10 个构建期参数（平滑核 / ΔE 容差 / 木色 / 极浅灰）在点「构建 LUT」时
+按主面板当前值传给构建器（v1.3.2 起已接线）；hi_r_lo / hi_r_hi 是旧 hi 算法参数，
+当前爬山算法不使用（界面标 ⚠）。
 """
 import os
 import sys
@@ -511,7 +513,7 @@ class App:
         btn = tk.Button(box.head, text='展开 ▾', font=F_S, relief='flat', bg=BG,
                         fg=ACC, cursor='hand2', command=toggle)
         btn.pack(side='right')
-        tk.Label(body, text='⚠ = 构建期参数，当前版本未接线（仅 k_max/tac_max 在构建对话框里生效）',
+        tk.Label(body, text='⚠ = 旧 hi 算法参数（当前算法不使用）；构建期参数在「构建 LUT」时按面板值生效',
                  font=F_S, bg=CARD, fg=WARN, anchor='w', wraplength=520,
                  justify='left').pack(fill='x', padx=9, pady=(3, 1))
         for k in [k for k, m in config.PARAM_META.items() if m['group'] == 'advanced']:
@@ -553,7 +555,8 @@ class App:
             '· 程序不自带 ICC/LUT：先选目标 profile 构建一次 LUT，之后可复用。',
             '· LUT 构建约 12 分钟（lo 8 分钟 + hi 4 分钟）。',
             '· TAC 上限 / K 上限在「构建…」对话框里设置（③/⑥ 里的 k_max/tac_max 不会传给构建器）。',
-            '· ⚠ = 构建期参数，当前版本未接线：改它不会改变 LUT，也不会改变转换结果。',
+            '· 平滑核 / ΔE 容差 / 木色 / 极浅灰是构建期参数：改完点「构建 LUT」才生效（转换不受影响）。',
+            '· ⚠ = 旧 hi 算法参数（hi_r_lo / hi_r_hi），当前爬山算法不使用，改它无效果。',
             '· 运行期参数（提亮/噪点/抖动/台阶软化/V 判据/分流/平滑开关等）改完立即生效。',
             '· 开始转换后会锁定参数与目标控件，避免同一批文件用不同参数。',
             '· 「恢复默认」会同时刷新界面显示；参数旁的「?」可查看中英物理意义。',
@@ -710,7 +713,8 @@ class App:
             try:
                 with contextlib.redirect_stdout(_W()):
                     build_lut.build(icc_path, out_dir, 'both',
-                                    verbose=True, tac=tac, kmax=kmax)
+                                    verbose=True, tac=tac, kmax=kmax,
+                                    cfg=copy.deepcopy(cfg))
                 self.ui(lambda: self._build_done(out_dir, None))
             except Exception as e:
                 self.ui(lambda: self._build_done(out_dir, e))

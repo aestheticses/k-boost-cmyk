@@ -246,21 +246,23 @@ Full details (where to find profiles, build times, exit codes, which parameters 
 
 ## 参数 ｜ Parameters
 
-共 **22 个可见参数**，但当前版本**并非全部生效**（诚实说明；GUI 里未接线的标 ⚠，CLI `--help` 有标注）：
+共 **22 个可见参数**：**运行期生效 8 个**、**构建期 12 个**（TAC/K 上限 2 个在「构建 LUT」对话框里填；平滑核 / ΔE 容差 / 木色 / 极浅灰 10 个按主面板当前值传给构建器，v1.3.2 起已接线）、**旧 hi 算法参数 2 个**（当前爬山算法不使用）：
 
 | 类别 | 数量 | 参数 | 说明 |
 |---|---|---|---|
 | 运行期生效 | 8 | `rgb_lighten`、`noise_level`、`bayer_dither`、`step_soften_enable`、`v_protect_threshold`、`v_transition_band`、`split_threshold`、`color_c_thr` | 改完立即生效，不影响 LUT |
-| 构建期（构建对话框） | 2 | `k_max`、`tac_max` | 只在「构建 LUT」对话框（或 `--tac/--kmax`）生效；GUI/CLI 里这两个字段的值不会传给构建器 |
-| 构建期但未接线 | 12 | `wood_guard`、`wood_guard_strength`、`light_gray_guard`、`light_gray_strength`、`lut_smooth`、`de_tol`、`hi_r_lo`、`hi_r_hi`、`smooth_lo_k`、`smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy` | 当前版本改它们**不会**改变 LUT，也不会改变转换结果；保留是为将来接线 |
+| 构建期 · 对话框 | 2 | `k_max`、`tac_max` | 在「构建 LUT」对话框里填（或 CLI `--tac/--kmax`），决定 LUT 的油墨上限 |
+| 构建期 · 已接线 | 10 | `wood_guard`、`wood_guard_strength`、`light_gray_guard`、`light_gray_strength`、`lut_smooth`、`de_tol`、`smooth_lo_k`、`smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy` | v1.3.2 起：点「构建 LUT」时按主面板当前值传给构建器；改完需重建 LUT 才生效（命令行用 `build_lut.py --config`） |
+| 旧 hi 算法参数 | 2 | `hi_r_lo`、`hi_r_hi` | 旧版用 r=C*/Cmax 自适应控制 K 提升；现 hi 改为「以 lo 的 K 为基准双向爬山 + 加权评分」，不再使用，保留仅为兼容旧 run_config |
 
-22 visible parameters, **not all effective in this version** (honest disclosure; GUI marks unwired ones with ⚠):
+22 visible parameters: **8 effective at run time**, **12 build-time** (2 TAC/K limits in the Build-LUT dialog; 10 smoothing-kernel / ΔE-tolerance / wood / light-grey parameters passed from the main panel, wired since v1.3.2), and **2 legacy hi-algorithm parameters** (unused by the current hill-climb hi path):
 
 | Group | Count | Parameters | Notes |
 |---|---|---|---|
 | Effective at run time | 8 | `rgb_lighten`, `noise_level`, `bayer_dither`, `step_soften_enable`, `v_protect_threshold`, `v_transition_band`, `split_threshold`, `color_c_thr` | Apply immediately; LUT unaffected |
-| Build-time (dialog) | 2 | `k_max`, `tac_max` | Applied via the Build-LUT dialog (or `--tac/--kmax`); these config fields are not passed to the builder |
-| Build-time, NOT wired | 12 | `wood_guard`, `wood_guard_strength`, `light_gray_guard`, `light_gray_strength`, `lut_smooth`, `de_tol`, `hi_r_lo`, `hi_r_hi`, `smooth_lo_k`, `smooth_lo_cmy`, `smooth_hi_k`, `smooth_hi_cmy` | Changing them currently changes neither the LUT nor the conversion |
+| Build-time · dialog | 2 | `k_max`, `tac_max` | Set in the Build-LUT dialog (or `--tac/--kmax`); define the LUT's ink limits |
+| Build-time · wired | 10 | `wood_guard`, `wood_guard_strength`, `light_gray_guard`, `light_gray_strength`, `lut_smooth`, `de_tol`, `smooth_lo_k`, `smooth_lo_cmy`, `smooth_hi_k`, `smooth_hi_cmy` | Since v1.3.2: passed to the builder from the main panel when you click Build LUT; rebuild the LUT to apply (`build_lut.py --config` on the CLI) |
+| Legacy hi params | 2 | `hi_r_lo`, `hi_r_hi` | Old r=C*/Cmax adaptive K boost; the current hill-climb + weighted-score hi path does not use them (kept for old run_config compatibility) |
 
 逐项状态与中英物理意义：
 

@@ -155,7 +155,7 @@ def _check_lo_fp(lo, fp_now, verbose):
         print('  lo LUT 指纹校验通过（icc %s…）' % str(fp_lo.get('icc_md5', ''))[:8], flush=True)
 
 
-def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None):
+def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None):
     """lo 路径 K 搜索（v5.13ac）：粗扫 0.05 + 局部细扫 0.01。
 
     旧实现对每点按 1%（94 档）全扫 [0, cap]，取「de≤DE_TOL 中 TAC 最小」→ 476 s。
@@ -169,6 +169,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None):
     """
     import time as _t
     import lut_cmyk as L
+    de_tol = L.DE_TOL if de_tol is None else float(de_tol)
     Np = len(lab)
     t0 = _t.time() if t0 is None else t0
     w_range = np.maximum(hi_k - lo_k, 1e-9)
@@ -185,7 +186,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None):
                                 jac_every=2, per_point=True)
         tac_c = cmy_c.sum(1) + k_c
         idx_c = np.round(cf * n1).astype(np.int64)
-        ok_c = de_c <= L.DE_TOL
+        ok_c = de_c <= de_tol
         better_ok = ok_c & (tac_c < coarse_tac)
         if better_ok.any():
             coarse_tac[better_ok] = tac_c[better_ok]
@@ -213,7 +214,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None):
         m = de_i < best_any_de
         if m.any():
             best_any_de[m] = de_i[m]; best_any_k[m] = k_t_i[m]; best_any_cmy[m] = cmy_i[m]
-        ok = de_i <= L.DE_TOL
+        ok = de_i <= de_tol
         better = ok & (tac_i < best_ok_tac)
         if better.any():
             best_ok_tac[better] = tac_i[better]; best_ok_k[better] = k_t_i[better]
@@ -230,7 +231,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None):
 
 
 def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, lo_path=None,
-              tac_base=3.20, tac_top=3.30, k_max=None):
+              tac_base=3.20, tac_top=3.30, k_max=None, cfg=None):
     """构建柱坐标 LUT。which: 'lo' / 'hi'。
 
     kb      : 已构造的 KBooster（目标 ICC 由它决定）；None 时用 core 的默认目标（Japan）。
@@ -240,10 +241,26 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     tac_top : **TAC 上限**（默认 330%，Japan 2001 Coated 规格）。
               不同印刷条件不同：US Web Coated SWOP ≈ 300%，非涂布纸更低。
     k_max   : **K 硬上限**（默认 0.93）。非涂布纸建议压到 0.85~0.88，否则暗部糊死。
+    cfg     : config.BoostConfig。给出时用其中的构建期参数（de_tol / wood_guard* /
+              light_gray_guard* / lut_smooth / smooth_lo_* / smooth_hi_*）；
+              不给时用 lut_cmyk / 本模块的常量（旧行为，结果逐位不变）。
     """
     import lut_cmyk as L
     import core
     kmax = L.K_MAX if k_max is None else float(k_max)
+    # 构建期参数（v1.3.2 接线）：cfg=None 时全部回退模块常量，构建结果与旧版逐位相同
+    de_tol = L.DE_TOL if cfg is None else float(cfg.de_tol)
+    wood_on = L.WOOD_F_ENABLE if cfg is None else bool(cfg.wood_guard)
+    wood_str = L.WOOD_F_STRENGTH if cfg is None else float(cfg.wood_guard_strength)
+    lg_on = True if cfg is None else bool(cfg.light_gray_guard)
+    lg_str = None if cfg is None else float(cfg.light_gray_strength)
+    smooth_on = True if cfg is None else bool(cfg.lut_smooth)
+    sm_lo = SMOOTH_LO if cfg is None else {
+        'K': tuple(float(x) for x in cfg.smooth_lo_k),
+        'CMY': tuple(float(x) for x in cfg.smooth_lo_cmy)}
+    sm_hi = SMOOTH_HI if cfg is None else {
+        'K1': tuple(float(x) for x in cfg.smooth_hi_k),
+        'CMY1': tuple(float(x) for x in cfg.smooth_hi_cmy)}
     if kb is None:
         core._init_bf()
         kb = core._get_kb(None)
@@ -258,7 +275,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
 
     c0 = kb.lab_to_cmyk(lab)
     Lf = lab[:, 0]
-    cap = np.minimum(L._k_cap(kb, Lf), kmax)
+    cap = np.minimum(L._k_cap(kb, Lf, lg_on, lg_str), kmax)
     Cstar = np.hypot(lab[:, 1], lab[:, 2])
     cmax_all = kb._cmax_at(lab)
     r_rel = Cstar / np.maximum(cmax_all, 1e-6)
@@ -396,7 +413,8 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
                 Np, __import__('time').time() - t0), flush=True)
     else:
         # ---- lo：粗扫 0.1 + 局部细扫 0.01（实现见模块级 _lo_search）----
-        k_t, cmy, has_ok = _lo_search(kb, lab, c0, lo_k, hi_k, verbose=verbose, t0=t0)
+        k_t, cmy, has_ok = _lo_search(kb, lab, c0, lo_k, hi_k, verbose=verbose, t0=t0,
+                                      de_tol=de_tol)
 
     # ---- 顺序（v5.13s）：中性灰补 K 在前，木色保护在后 ----
     #   （木色保护会把 K 降下来，必须放在中性灰补 K 之后，否则被补 K 覆盖）
@@ -422,7 +440,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             for _r in range(3):
                 cmy_try, de_n = kb._solve(lab[sub], k_s, cmy_s, iters=12,
                                           jac_every=2, per_point=True)
-                ok_n = de_n <= L.DE_TOL
+                ok_n = de_n <= de_tol
                 cmy_s[ok_n] = cmy_try[ok_n]
                 k_s[~ok_n] = 0.5 * (k_ref[~ok_n] + k_s[~ok_n])
                 if ok_n.all():
@@ -435,14 +453,14 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
                     int(moved.sum()), (k_t[moved] - k_prev[moved]).mean() * 100), flush=True)
 
     # 木色保护
-    if L.WOOD_F_ENABLE:
+    if wood_on:
         wb = L._wood_bump(lab[:, 0], lab[:, 1], lab[:, 2])
         hit = wb > 0.01
         if hit.any():
             k_before = k_t[hit].copy(); cmy_h = cmy[hit].copy()
             lab_h = lab[hit]; wbh = wb[hit]
             k_final = k_before.copy(); cmy_final = cmy_h.copy()
-            s = np.full(len(wbh), L.WOOD_F_STRENGTH)
+            s = np.full(len(wbh), wood_str)
             active = wbh > 0.02
             for _r in range(L.WOOD_F_BACKOFF_ROUNDS):
                 if not active.any():
@@ -464,8 +482,12 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     out = np.concatenate([cmy, k_t[:, None]], 1).reshape(nL2, nC, nH2, 4)
 
     t_s = __import__('time').time()
-    if is_hi:
-        c1 = SMOOTH_HI
+    de_f = None
+    if not smooth_on:
+        if verbose:
+            print('  平滑已关闭（lut_smooth=False）', flush=True)
+    elif is_hi:
+        c1 = sm_hi
         kk = np.clip(_blur3d(out[..., 3].copy(), L._mk_kern(*c1['K1'])), 0.0, kmax)
         cmy_new, _ = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
                                jac_every=2, per_point=True)
@@ -484,7 +506,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         cmy_new2 = cmy_new2.reshape(nL2, nC, nH2, 3)
         out = np.concatenate([cmy_new2, kk2[..., None]], axis=3)
     else:
-        c2 = SMOOTH_LO
+        c2 = sm_lo
         kk = np.clip(_blur3d(out[..., 3].copy(), L._mk_kern(*c2['K'])), 0.0, kmax)
         cmy_new, de_f = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
                                   jac_every=2, per_point=True)
@@ -523,7 +545,7 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     # 验收值。这里对**映射后的最终 out** 重算一次 de，作为构建质量指标。
     t_tac = __import__('time').time()
     de_fin = np.linalg.norm(kb._cmyk2lab(np.ascontiguousarray(out.reshape(-1, 4))) - lab, axis=1)
-    if verbose:
+    if verbose and smooth_on:
         print('  平滑 %.0fs de均 %.3f p95 %.3f（映射前）' % (
             __import__('time').time() - t_s, float(de_f.mean()),
             float(np.percentile(de_f, 95))), flush=True)

@@ -215,7 +215,7 @@ PARAM_META: dict[str, dict[str, Any]] = {
             "**为什么分两步**：相邻格点若分成差异大的组合，插值后在图上显出 K 阶梯；"
             "先让 K 连续再重解 CMY，既不丢精度又消除阶梯（一起平滑会让 ΔE 涨 70%）。\n"
             "**注意**：平滑对象是 LUT 格点，不是图像像素——后者会把图糊掉。\n"
-            "当前版本此开关未接线（构建器固定开启平滑，见状态列）。"
+            "v1.3.2 起已接线：GUI 点「构建 LUT」时按面板当前值传给构建器（命令行用 build_lut.py --config）。"
         ),
         "physics_en": (
             "Gaussian smoothing on the **LUT lattice** (the v5.13 shipped LUT is a cylindrical "
@@ -560,24 +560,30 @@ PARAM_META: dict[str, dict[str, Any]] = {
 
 
 # ============================================================================
-# 参数状态（v1.3 修复2：诚实标注）
-#   runtime          → 运行期参数，GUI/CLI 转换时由 core.py 读取，立即生效
-#   buildtime_dialog → 构建期参数，只在 GUI「构建 LUT」对话框的 TAC/K 输入框生效，
-#                      本 config 字段的值**不会**传给构建器
-#   buildtime_unwired→ 构建期参数，当前版本**未接线**：改它不改变 LUT，也不改变转换结果
+# 参数状态（v1.3.2：构建期参数接线）
+#   runtime             → 运行期参数，转换时由 core.py 读取，立即生效
+#   buildtime_dialog    → 构建期参数，只在 GUI「构建 LUT」对话框的 TAC/K 输入框生效
+#   buildtime_connected → 构建期参数，**已接线**：点「构建 LUT」时按主面板当前值传入构建器
+#   buildtime_unwired   → 旧 hi 算法参数，当前 hi 爬山算法不使用（保留字段兼容旧 run_config）
 # ============================================================================
 STATUS_RUNTIME = "runtime"
 STATUS_BUILDTIME_DIALOG = "buildtime_dialog"
+STATUS_BUILDTIME_CONNECTED = "buildtime_connected"
 STATUS_BUILDTIME_UNWIRED = "buildtime_unwired"
 
-# 12 个"构建期但当前未接线"的参数（C 报告：既不被 core 读，也不被 LUT 构建器读）
-_BUILDTIME_UNWIRED_KEYS = (
+# 10 个已接线的构建期参数：build_lut.build(cfg=...) → lut_cyl.build_cyl(cfg=...)
+#   wood_guard*/light_gray_guard* → 局部保护开关与强度
+#   de_tol                        → 求解容差
+#   lut_smooth / smooth_lo_* / smooth_hi_* → 平滑开关与核
+_BUILDTIME_CONNECTED_KEYS = (
     "wood_guard", "wood_guard_strength",
     "light_gray_guard", "light_gray_strength",
     "lut_smooth",
-    "de_tol", "hi_r_lo", "hi_r_hi",
-    "smooth_lo_k", "smooth_lo_cmy", "smooth_hi_k", "smooth_hi_cmy",
+    "de_tol", "smooth_lo_k", "smooth_lo_cmy", "smooth_hi_k", "smooth_hi_cmy",
 )
+# 2 个旧 hi 算法参数：旧版用 r=C*/Cmax 自适应控制 K 提升量；现 hi 改用
+# 「以 lo 的 K 为基准双向爬山 + 4 项加权评分」，不再有 r 门控 → 保留字段但无效果。
+_BUILDTIME_UNWIRED_KEYS = ("hi_r_lo", "hi_r_hi")
 # 2 个构建期参数：值只在构建对话框里生效（config 字段本身不传给构建器）
 _BUILDTIME_DIALOG_KEYS = ("k_max", "tac_max")
 
@@ -589,15 +595,28 @@ _STATUS_TEXT = {
         "build-time only: applied when building the LUT (TAC/K fields in the Build-LUT dialog, "
         "or build_lut.py --tac/--kmax); this field's value is not passed to the builder",
     ),
+    STATUS_BUILDTIME_CONNECTED: (
+        "构建期参数 · 已接线：点「构建 LUT」时按主面板当前值传给构建器（改完需重建 LUT 才生效）",
+        "build-time parameter · wired: passed to the builder when you click Build LUT "
+        "(rebuild the LUT to apply)",
+    ),
     STATUS_BUILDTIME_UNWIRED: (
-        "构建期参数 · 当前版本未接线：改它不会改变 LUT，也不会改变转换结果",
-        "build-time parameter · NOT wired in this build: changing it does not affect the LUT or the conversion",
+        "旧 hi 算法参数 · 当前 hi 爬山算法不使用（保留字段以兼容旧 run_config，改它无效果）",
+        "legacy hi-algorithm parameter · unused by the current hill-climb hi path "
+        "(kept for old run_config compatibility; no effect)",
     ),
 }
 
 
 def _mark_param_status() -> None:
     """把状态写进 PARAM_META（不新增可见参数，只加标注字段）。"""
+    for key in _BUILDTIME_CONNECTED_KEYS:
+        if key in PARAM_META:
+            PARAM_META[key].update({
+                "status": STATUS_BUILDTIME_CONNECTED,
+                "status_zh": _STATUS_TEXT[STATUS_BUILDTIME_CONNECTED][0],
+                "status_en": _STATUS_TEXT[STATUS_BUILDTIME_CONNECTED][1],
+            })
     for key in _BUILDTIME_UNWIRED_KEYS:
         if key in PARAM_META:
             PARAM_META[key].update({
@@ -634,6 +653,11 @@ def is_unwired(meta: dict[str, Any]) -> bool:
     return param_status(meta) == STATUS_BUILDTIME_UNWIRED
 
 
+def is_buildtime_connected(meta: dict[str, Any]) -> bool:
+    """该参数是否构建期已接线（改完重建 LUT 才生效）。"""
+    return param_status(meta) == STATUS_BUILDTIME_CONNECTED
+
+
 def param_status_text(meta: dict[str, Any], zh: bool = True) -> str:
     """状态的中/英文一句话说明。"""
     return (meta.get("status_zh") if zh else meta.get("status_en")) or (
@@ -648,7 +672,8 @@ def visible_param_keys() -> list[str]:
 
 def visible_param_counts() -> dict[str, int]:
     """可见参数按状态计数，供文档/README/GUI 统一引用。"""
-    out = {STATUS_RUNTIME: 0, STATUS_BUILDTIME_DIALOG: 0, STATUS_BUILDTIME_UNWIRED: 0}
+    out = {STATUS_RUNTIME: 0, STATUS_BUILDTIME_DIALOG: 0,
+           STATUS_BUILDTIME_CONNECTED: 0, STATUS_BUILDTIME_UNWIRED: 0}
     for k in visible_param_keys():
         out[param_status(PARAM_META[k])] += 1
     out["total"] = len(visible_param_keys())
