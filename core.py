@@ -349,6 +349,10 @@ def _step_soften(rgb8, dead=STEP_SOFTEN_DEAD):
     Ss = max(0.6, S / SC)
     # ---- GPU（torch；有 CUDA 用 CUDA，没有则用 CPU 的 conv2d，仍比 Pillow 快）----
     try:
+        # KBOOST_NO_GPU=1：跳过 torch 路径，强制走下面的 numpy 回退。
+        # 发布版 exe 是严格纯 CPU（没有 torch），这个开关让源码侧能逐位复现 exe 结果。
+        if os.environ.get('KBOOST_NO_GPU', '') not in ('', '0', 'false', 'False'):
+            raise ImportError('KBOOST_NO_GPU=1')
         import torch
         import torch.nn.functional as _F
         dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
