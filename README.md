@@ -20,17 +20,65 @@ Not a general colour-management replacement — it does one job: K-boost separat
 
 ## 原理 ｜ How it works
 
+分色按**源文件类型走三条路线**，不是所有图都走同一条；随后再做**图级**（整张图）分流选 LUT。
+
+Separation takes **one of three routes depending on the source type** — not every image follows the same path — and only then does it pick the LUT with a per-image routing decision.
+
+**① RGB 源 / RGB source**
+
 ```
-图片 image ──▶ Lab ──▶ [按彩色面积占比分流]
-                        │  route by coloured-area fraction
-                        ├─▶ lo LUT（强增黑：灰白区单色黑为主 / aggressive K）
-                        └─▶ hi LUT（彩度优先：饱和区保彩度 / chroma-first）
-                                  └─▶ CMYK（JPEG q100 4:4:4 / 透明 PSD）
+RGB ──▶ 暗部提亮（RGB 域加性鼓包）──▶ 16bit 加噪 ──▶ A2B 转 Lab
+     ──▶ 图级分流 ──▶ 台阶软化（8bit 高低频分频软阈值）──▶ LUT 查表 ──▶ CMYK
 ```
 
-LUT 是**柱坐标** `(L, C_rel, h)` 网格（120 × 65 × 120），由目标 ICC 的 B2A 表 + K 选择求解器构建，再做两步平滑消除 K 台阶；分流判据是**彩色面积占比**（`mean(C* > 5)`）。可选处理包括 RGB 暗部提亮、16bit 噪点、8bit Bayer 抖动、台阶软化、V 判据纯 K 保护、木色保护、极浅灰掺 CMY。
+先在 RGB 域做「按图定锚点」的暗部提亮（三通道加同一个增量，色相不动），再在 16bit 域加噪、转 Lab；分流后做台阶软化（**只对 RGB 源**，把 1 级灰度台阶摊成斜坡），然后查表。V 判据与木色/浅灰保护在这里不参与（RGB 源没有原 CMYK 可保护）。
 
-The LUTs are **cylindrical** `(L, C_rel, h)` grids (120 × 65 × 120) built from the target ICC's B2A table plus a K-selection solver, then smoothed twice to remove K stair-steps. Routing uses the **coloured-area fraction** (`mean(C* > 5)`). Optional passes: RGB shadow lift, 16-bit noise, 8-bit Bayer dither, 8-bit step softening, V-criterion pure-K protection, wood-tone guard, light-grey CMY blend.
+Shadow lift is applied in RGB space first (the same additive bump on all three channels, so hue stays put), then noise is added in 16-bit before the A2B conversion; after routing, 8-bit step softening runs (**RGB sources only**, turning 1-level steps into ramps) and the LUT is sampled. The V-criterion and wood/light-grey guards do not apply here — an RGB source has no original CMYK to protect.
+
+**② CMYK 源 · 同族 / CMYK source, same family**（源 ICC 与目标 ICC 的 A2B 中位差 < 1.0 / A2B median delta < 1.0）
+
+```
+源 CMYK ──▶ 源 profile A2B ──▶ Lab（不加噪、不走 RGB 往返）──▶ 固定 lo LUT
+        ──▶ K 不倒退（保住原 K）──▶ 回读 ΔE 熔断（超标像素回退原分色）──▶ CMYK
+```
+
+这条路线**不做图级分流**：原图手里已经有真实 K，再用图级统计去猜「该提多少黑」既多余又更差（一图两况时任何图级阈值都会错一半）。固定走 lo LUT，把 LUT 给出的小于原 K 的像素保留原 K，最后逐像素回读 ΔE，超标的直接退回原分色。
+
+This route **skips per-image routing**: the file already carries a real K, so guessing "how much black this image needs" from image statistics is both redundant and worse (any image-level threshold gets half of a mixed image wrong). It always uses the lo LUT, keeps the original K wherever the LUT would lower it, then re-reads ΔE per pixel and falls back to the original separation for offenders.
+
+**③ CMYK 源 · 异族/无 ICC / CMYK source, foreign or untagged**
+
+源 profile A2B → Lab + Lab 域微扰（±0.3）→ 图级分流 → LUT 查表 → V 判据纯 K 保护。
+
+Source A2B → Lab with a ±0.3 Lab-domain jitter → per-image routing → LUT sampling → V-criterion pure-K protection.
+
+② ③ 两条 CMYK 路线在查表之后还会过一遍 **V 判据纯 K 保护**：`v = max(0.93−K,0)·√[(C−0.06)(M−0.06)(Y−0.06)]`，v 低于阈值的像素（已是纯 K / 单色 / 没有 CMY 可换）原样保留原 CMYK，不重分色。
+
+Both CMYK routes (② and ③) then pass through **V-criterion pure-K protection**: with `v = max(0.93−K,0)·√[(C−0.06)(M−0.06)(Y−0.06)]`, pixels whose v is below the threshold (already pure-K / uni-colour / no CMY left to trade) keep their original CMYK untouched.
+
+**图级分流判据 / Routing criterion**
+
+`colored = mean(C* > 5)`（C\*≈5 是肉眼勉强能辨出颜色的门槛 / the threshold where colour becomes just perceptible）：
+
+- `colored > 0.475` → 高饱和图 → **hi LUT（彩度优先：ΔE 达标解里回读彩度最大）** / high-chroma image → hi LUT (among solutions within ΔE tolerance, keep the highest chroma)
+- 否则 → **lo LUT（强增黑：ΔE 达标解里 TAC 最小）** / otherwise → lo LUT (among solutions within ΔE tolerance, minimise TAC)
+
+**这是图级分流**：整张图走同一条 LUT，LUT 内部再按每个像素的 `(L, C_rel, h)` 查表决定 K/CMY 组合，不是逐区域切换。lo/hi 描述的是「整图的取舍取向」，不是「图的某个区域」。
+
+**This is per-image routing**: the whole image goes through a single LUT; inside the LUT every pixel is looked up by its `(L, C_rel, h)` to decide the K/CMY split. It is not switched per region. "lo/lo" describes the trade-off taken for the *whole image*, not a region of it.
+
+**LUT 本身 / The LUTs**
+
+柱坐标 `(L, C_rel, h)` 网格（120 × 65 × 120），由目标 ICC 的 B2A 表 + K 选择求解器构建，再做两步平滑消除 K 台阶（先平滑 K → 用平滑 K 重解 CMY → 再轻平滑 CMY）。C_rel = C\* / Cmax(L,h) 是「相对色域饱和度」，超过 1.0 的部分由 5 档外扩格点兜住超色域像素。
+
+Cylindrical `(L, C_rel, h)` grids (120 × 65 × 120), built from the target ICC's B2A table plus a K-selection solver, then smoothed twice to kill K stair-steps (smooth K → re-solve CMY with the smoothed K → lightly smooth CMY). `C_rel = C*/Cmax(L,h)` is saturation relative to the gamut boundary; the 1.0–1.2 band has 5 extra lattice steps for out-of-gamut pixels.
+
+**输出 / Output**
+
+无透明 → CMYK JPEG（q100 4:4:4，嵌入目标 ICC，8bit Bayer 抖动）；有透明 → CMYK + alpha PSD（内置写入器，不依赖 Photoshop）。
+
+No transparency → CMYK JPEG (q100 4:4:4, target ICC embedded, 8-bit Bayer dither); with transparency → CMYK + alpha PSD written by the built-in writer, no Photoshop required.
+
 
 ## 安装 ｜ Install
 
