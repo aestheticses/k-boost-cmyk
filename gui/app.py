@@ -706,23 +706,23 @@ class App:
         icc_path = self.icc_path          # 线程内用快照，避免用户中途改 ICC
         self._lock_ui(True)
         self.build_btn.configure(state='disabled')
-        self.prog.configure(mode='indeterminate')
-        self.prog.start(12)
+        self.prog.configure(mode='determinate', maximum=100, value=0)
         self.log('开始构建 LUT：TAC %.0f%% / K %.0f%% → %s' % (tac, kmax, out_dir))
-        # 状态栏计时 + 阶段提示（构建是长任务，用户需要看到它在动）
-        _t0 = time.time()
         try:
             import build_lut as _bl
             _bl._stage('gui build_async enter out=%s' % out_dir)
         except Exception:
             pass
 
-        def _tick():
-            if not self.building:
-                return
-            self.status.configure(text='构建 LUT 中… %d s（阶段日志见下方）' % (time.time() - _t0))
-            self.root.after(1000, _tick)
-        self.root.after(1000, _tick)
+        def _build_progress(frac, stage):
+            """真实进度：build_lut 每推进一步回调（0~1 + 阶段名）。"""
+            def _do():
+                if not self.building:
+                    return
+                pct = int(round(frac * 100))
+                self.prog.configure(mode='determinate', maximum=100, value=pct)
+                self.status.configure(text='构建 LUT：%s  %d%%' % (stage, pct))
+            self.ui(_do)
 
         def work():
             import io
@@ -741,7 +741,8 @@ class App:
                 with contextlib.redirect_stdout(_W()):
                     build_lut.build(icc_path, out_dir, 'both',
                                     verbose=True, tac=tac, kmax=kmax,
-                                    cfg=copy.deepcopy(cfg))
+                                    cfg=copy.deepcopy(cfg),
+                                    progress=_build_progress)
                 build_lut._stage('gui worker done')
                 self.ui(lambda: self._build_done(out_dir, None))
             except Exception as e:
@@ -756,8 +757,8 @@ class App:
         self.building = False
         self._lock_ui(False)
         self.build_btn.configure(state='normal')
-        self.prog.stop()
-        self.prog.configure(mode='determinate', value=0)
+        self.prog.configure(value=0)
+        self.status.configure(text='')
         if err:
             self.log('构建失败：%r' % err)
             messagebox.showerror('构建失败', repr(err))
