@@ -729,11 +729,13 @@ class App:
             import contextlib
             import build_lut
 
+            _app = self   # 注意：_W.write 里的 self 是 _W 实例，日志必须走 App 实例
+
             class _W(io.TextIOBase):
                 def write(self, s):
                     s = s.strip()
                     if s:
-                        self.log(s)
+                        _app.log(s)
                     return len(s)
 
             try:
