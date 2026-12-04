@@ -4,6 +4,19 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+## 两个版本 ｜ Two editions
+
+**当前分支是 Skill 版**（`skill`）：DeepSeek Harness 技能包格式。把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调 `cli/` 与 `scripts/`。
+
+**This branch is the Skill edition** (`skill`): a DeepSeek Harness skill package. Drop the folder into `~/.dsh/skills/k-boost-cmyk/`, then ask the agent to "K-boost these images"; it follows `SKILL.md` and drives `cli/` + `scripts/` for you.
+
+**源码版**（`main` 分支）：面向自己跑程序的用户 —— 命令行 + GUI 图形界面，可以自己打包 Windows exe（Release 里也有现成 exe 可下）。
+
+**Source edition** (`main` branch): for people who run it themselves — CLI + GUI, plus a packaged Windows exe in Releases.
+
+> 两个分支的**代码完全一致**，差别只在 `SKILL.md`（技能说明书）和 README 里这段说明。
+> **The code is identical on both branches**; only `SKILL.md` (the skill instructions) and this section differ.
+
 九图对比：上排是图像效果（两张 CMYK 都用**绝对比色**转回 RGB 以便公平对比）；中排是原图灰度与两张 K 版（**K 值越大显示越黑**）；下排是原图 B 通道与两张青版（**青墨越多显示越黑**）——本工具把青版换成黑版的效果一眼可见。标准转换 = 相对比色、无黑场补偿。
 
 Nine-panel comparison: the top row is the rendered result (both CMYK images converted back to RGB with **absolute colorimetric** for a fair comparison); the middle row is the original's grey plus the two K plates (**larger K renders darker**); the bottom row is the original's B channel plus the two C plates (**more cyan ink renders darker**) — the swap of cyan for black is visible at a glance. "Standard" means relative colorimetric, no black point compensation.
