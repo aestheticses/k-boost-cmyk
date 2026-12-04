@@ -232,16 +232,14 @@ Full details (where to find profiles, build times, when a rebuild is required): 
 
 ## 实测数据 ｜ Verified numbers
 
-Japan Color 2001 Coated、标准流程（噪点 + 抖动 + 台阶软化全开）：
+Japan Color 2001 Coated、标准流程（噪点 + 抖动 + 台阶软化全开），两张内容丰富的实拍图（12.8MP 彩色场景背景、11.2MP 产品图）：
 
-Japan Color 2001 Coated, standard flow (noise + dither + step softening all on):
+Japan Color 2001 Coated, standard flow (noise + dither + step softening all on), on two content-rich real photos (a 12.8 MP colour scene background and an 11.2 MP product shot):
 
-| 样本 ｜ Sample | ΔE 均值 ｜ mean | 路线 ｜ Route |
-|---|---|---|
-| 高饱和样本 A（彩色场景） ｜ high-chroma A | 3.71 | hi |
-| 高饱和样本 B（彩色场景） ｜ high-chroma B | 4.26 | hi |
-| 低饱和样本 A（灰白背景） ｜ low-chroma A | 0.25 | lo |
-| 低饱和样本 B（灰白背景） ｜ low-chroma B | 0.24 | lo |
+| 样本 ｜ Sample | 尺寸 ｜ Size | ΔE 均值 ｜ mean | K 均值 ｜ mean K | TAC 均值 ｜ mean TAC | 路线 ｜ Route |
+|---|---|---|---|---|---|
+| 彩色场景照 ｜ colour scene | 3200×4000（12.8 MP） | 0.96 | 58% | 201% | hi |
+| 产品图 ｜ product shot | 2809×4000（11.2 MP） | 0.14 | 74% | 225% | hi |
 
 同一份 ICC 构建两次结果**逐位一致（md5 相同）**；换用美国油墨 profile（US Web Coated SWOP v2）构建结果同样健康（无 NaN、K 行间差 p99 ≈ 0.028、TAC 封顶、边界正确）——跨印刷条件的 ΔE 变大是必然的。
 
