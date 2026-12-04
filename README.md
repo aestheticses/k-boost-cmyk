@@ -4,6 +4,10 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+**装进 DeepSeek Harness**：`git clone -b skill https://github.com/aestheticses/k-boost-cmyk.git ~/.dsh/skills/k-boost-cmyk`，然后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」。不想装技能也行：`pip install -r requirements.txt` 后直接跑 `cli/run.py`（见「三步上手」）。
+
+**Use it inside DeepSeek Harness**: `git clone -b skill https://github.com/aestheticses/k-boost-cmyk.git ~/.dsh/skills/k-boost-cmyk`, then ask the agent to "K-boost these images" or "convert these to Japan CMYK". No DSH? Install the requirements and run `cli/run.py` (see Quick start).
+
 <br>
 
 ## 和传统 GCR 有什么不同 ｜ How it differs from GCR
@@ -72,6 +76,18 @@ Product catalogues and interior shots going to a CMYK press, typical triggers:
 - **The print shop wants lower total ink**: saves ink, dries faster, less set-off and blocking
 - **The press has poor grey balance**: a grey built from C+M+Y is fragile — dot gain, register error or ink drift alone will make it mottle or shift. With a mostly-K grey plus a small CMY trim, the grey depends on one plate and is far more stable. Print shops often ask for this; this tool automates it while holding Lab
 - **The client asks you not to change the colour**: images with lots of grey/white background (walls, light-grey panels) most easily go dirty or band under aggressive GCR — that is what this tool is tuned for
+
+<br>
+
+## 常见叫法 ｜ Also known as
+
+**中文**：提黑保色、增强黑版、加黑、增黑（K 版增黑）、颜色不变、单色黑、省墨、降墨量、降总墨量（TAC）、灰平衡、黑版生成、黑版替代、GCR（灰成分替代）、UCR（底色去除）、Japan Color 转 CMYK、四色转单色黑、图片去偏色。
+
+**English**: K boost / black boost / black enhancement, black generation, black replacement, GCR (grey component replacement), UCR (under colour removal), ink optimization, ink saving, TAC reduction / total ink coverage reduction, save ink, CMYK separation / re-separation, preserve colour, grey balance, rich black to pure black, Japan Color conversion.
+
+这些词指向同一件事：**保持 Lab 颜色不变，把 CMY 里的等量灰成分换成 K**。如果你搜的是其中任何一个，你要的就是这个工具。
+
+They all point at the same job: **keep the Lab colour and swap the equal-CMY grey component for K**. If you searched any of those terms, this is the tool you were looking for.
 
 <br>
 
