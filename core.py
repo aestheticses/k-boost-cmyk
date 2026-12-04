@@ -31,6 +31,14 @@ def _inject_external_torch():
     """frozen 时尝试从本机 site-packages 加载 torch；返回找到的路径或 None。"""
     if not getattr(sys, 'frozen', False) or 'torch' in sys.modules:
         return None
+    # 发布版（packaging/pyinstaller.spec）把 no_gpu_probe.txt 打进包 → 严格纯 CPU：
+    # 即使本机装了匹配版本的 torch 也不加载，保证发布版行为可预测。
+    # 自用 GPU 版（packaging/pyinstaller_gpu.spec）不含该标记，才走下面的探测。
+    try:
+        if os.path.isfile(os.path.join(getattr(sys, '_MEIPASS', ''), 'no_gpu_probe.txt')):
+            return None
+    except Exception:
+        pass
     try:
         import torch  # noqa: F401
         return 'bundled'
@@ -99,7 +107,14 @@ if getattr(sys, 'frozen', False):
             _msg = 'frozen=1 site=%r torch=%s device=%s%s' % (
                 _TORCH_SITE, _t.__version__, _dev, _detail)
         except Exception as _e:
-            _msg = 'frozen=1 site=%r torch import failed: %r' % (_TORCH_SITE, _e)
+            _note = ''
+            try:
+                if os.path.isfile(os.path.join(getattr(sys, '_MEIPASS', ''),
+                                               'no_gpu_probe.txt')):
+                    _note = ' gpu_probe=disabled(release build)'
+            except Exception:
+                pass
+            _msg = 'frozen=1 site=%r torch import failed: %r%s' % (_TORCH_SITE, _e, _note)
         with open(os.path.join(tempfile.gettempdir(), 'kboost_gpu_probe.txt'),
                   'a', encoding='utf-8') as _fh:
             _fh.write(_msg + '\n')

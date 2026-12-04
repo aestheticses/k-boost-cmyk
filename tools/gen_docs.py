@@ -51,34 +51,30 @@ def gen(lang):
     out.append('# 参数说明（%s）\n' % ('中文' if zh else 'English'))
     counts = config.visible_param_counts()
     if zh:
+        _dialog_n = counts[config.STATUS_BUILDTIME_DIALOG]
+        _conn_n = counts[config.STATUS_BUILDTIME_CONNECTED]
         out.append('共 **%d** 个可见参数：**运行期生效 %d 个**；**构建期 %d 个**'
-                   '（TAC/K 上限在「构建 LUT」对话框里填、共 %d 个；平滑核 / ΔE 容差 / 木色 / 极浅灰 '
-                   '%d 个按主面板当前值传给构建器，v1.3.2 起已接线）；'
-                   '**旧 hi 算法参数 %d 个**（当前爬山算法不使用）。\n' % (
+                   '（平滑核 / ΔE 容差 / 木色 / 极浅灰 %d 个，点「构建 LUT」时按主面板当前值'
+                   '传给构建器）。TAC/K 上限不在参数面板里，在「构建 LUT」对话框或 CLI '
+                   '`--tac/--kmax` 中设置。\n' % (
                        counts['total'], counts[config.STATUS_RUNTIME],
-                       counts[config.STATUS_BUILDTIME_DIALOG] + counts[config.STATUS_BUILDTIME_CONNECTED],
-                       counts[config.STATUS_BUILDTIME_DIALOG],
-                       counts[config.STATUS_BUILDTIME_CONNECTED],
-                       counts[config.STATUS_BUILDTIME_UNWIRED]))
-        out.append('> 构建期参数（含已接线的 10 个）要**重建 LUT 才生效**；运行期参数改完立即生效。'
-                   '⚠ 只标在 `hi_r_lo` / `hi_r_hi` 上——它们是旧 hi 算法（r 自适应 K 提升）的参数，'
-                   '现 hi 爬山算法不使用，保留字段仅为兼容旧 run_config。\n')
+                       _dialog_n + _conn_n, _conn_n))
+        out.append('> 构建期参数要**重建 LUT 才生效**；运行期参数改完立即生效。'
+                   '旧的 `hi_r_lo` / `hi_r_hi`（旧 hi 算法 r 门控）已归入隐藏参数，'
+                   '当前爬山算法不使用，字段保留仅为兼容旧 run_config。\n')
     else:
+        _dialog_n = counts[config.STATUS_BUILDTIME_DIALOG]
+        _conn_n = counts[config.STATUS_BUILDTIME_CONNECTED]
         out.append('**%d** visible parameters: **%d effective at run time**; **%d build-time** '
-                   '(%d TAC/K limits set in the Build-LUT dialog; %d smoothing-kernel / '
-                   'ΔE-tolerance / wood / light-grey parameters passed from the main panel, '
-                   'wired since v1.3.2); **%d legacy hi-algorithm parameters** '
-                   '(unused by the current hill-climb hi path).\n' % (
+                   '(%d smoothing-kernel / ΔE-tolerance / wood / light-grey parameters passed '
+                   'from the main panel when you click Build LUT). The TAC/K limits are not in '
+                   'the panel — set them in the Build-LUT dialog or via `--tac/--kmax`.\n' % (
                        counts['total'], counts[config.STATUS_RUNTIME],
-                       counts[config.STATUS_BUILDTIME_DIALOG] + counts[config.STATUS_BUILDTIME_CONNECTED],
-                       counts[config.STATUS_BUILDTIME_DIALOG],
-                       counts[config.STATUS_BUILDTIME_CONNECTED],
-                       counts[config.STATUS_BUILDTIME_UNWIRED]))
-        out.append('> Build-time parameters (including the 10 wired ones) only take effect after '
-                   '**rebuilding the LUT**; runtime parameters apply immediately. ⚠ marks only '
-                   '`hi_r_lo` / `hi_r_hi` — legacy hi-algorithm (r-adaptive K boost) parameters '
-                   'that the current hill-climb hi path does not use; kept for old run_config '
-                   'compatibility.\n')
+                       _dialog_n + _conn_n, _conn_n))
+        out.append('> Build-time parameters only take effect after **rebuilding the LUT**; '
+                   'runtime parameters apply immediately. The legacy `hi_r_lo` / `hi_r_hi` '
+                   '(old r-gated hi algorithm) are now hidden parameters — the current '
+                   'hill-climb hi path does not use them; kept for old run_config compatibility.\n')
 
     for group, title in (('main', '主要设置' if zh else 'Main settings'),
                          ('advanced', '高级设置' if zh else 'Advanced settings')):
