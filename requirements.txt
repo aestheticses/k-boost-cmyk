@@ -1,0 +1,11 @@
+# 必需
+numpy>=1.24
+Pillow>=9.0
+psd-tools>=1.9
+tifffile>=2021.0
+
+# 图形界面（CLI 不需要）
+tkinterdnd2>=0.3
+
+# 可选：GPU 加速 LUT 插值（没有则自动用 numpy）
+# torch>=2.0

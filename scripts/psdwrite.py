@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""最小 PSD 写入器（8BPS v1）—— CMYK + 图层透明，不经 Photoshop。
+
+为什么自己写：pytoshop 写出的 PSD Photoshop 打开错色/全黑（通道顺序与合成数据不可控），
+而 PS 脚本方案每次都要启动 Photoshop（批量时慢、易被占用、易崩）。
+
+结构：
+  Header: channels=5, depth=8, mode=4(CMYK)
+  Color Mode Data: 空
+  Image Resources: ICC profile（resource 1039）
+  Layer and Mask Info: 1 个普通图层，通道 id = -1(alpha), 0(C), 1(M), 2(Y), 3(K)
+  Image Data: 5 个平面（C,M,Y,K,A）
+
+压缩：默认 RLE（PackBits）。逐行独立编码，行内自适应：
+  - 细节多的行 → 全 literal 快路径（合法 PackBits，几乎不膨胀）
+  - 平坦行 → 精细 run 编码（大段重复压得很小）
+
+用法：
+    from psdwrite import write_psd
+    write_psd('out.psd', cmyk01, alpha01, icc_bytes)   # cmyk01: (H,W,4) float 0..1
+"""
+import struct
+import numpy as np
+
+PSD_SIG = b'8BPS'
+MODE_CMYK = 4
+
+
+def _pascal(s, pad=4, enc='latin-1'):
+    b = s.encode(enc, 'replace')[:255]
+    out = bytes([len(b)]) + b
+    if pad > 1:
+        while len(out) % pad:
+            out += b'\x00'
+    return out
+
+
+def _res(res_id, data, name=''):
+    """Image Resource block: '8BIM' + id + Pascal name(pad2) + size + data(pad2)。"""
+    b = b'8BIM' + struct.pack('>H', res_id) + _pascal(name, 2)
+    b += struct.pack('>I', len(data)) + data
+    if len(data) % 2:
+        b += b'\x00'
+    return b
+
+
+def _literal(row):
+    """全 literal 编码：每 128 字节一个 header(127)，合法 PackBits，速度最快。"""
+    n = len(row)
+    if n == 0:
+        return b''
+    full = (n // 128) * 128
+    parts = []
+    if full:
+        blocks = np.ascontiguousarray(row[:full]).reshape(-1, 128)
+        hdr = np.full((blocks.shape[0], 1), 127, np.uint8)
+        parts.append(np.concatenate([hdr, blocks], axis=1).tobytes())
+    rest = row[full:]
+    if len(rest):
+        parts.append(bytes([len(rest) - 1]) + rest.tobytes())
+    return b''.join(parts)
+
+
+def _rle_row_fine(row):
+    """精细 PackBits：run 边界用 numpy 一次算好，再逐 run 输出。"""
+    n = len(row)
+    idx = np.flatnonzero(row[1:] != row[:-1]) + 1
+    starts = np.concatenate(([0], idx))
+    lens = np.diff(np.concatenate((starts, [n]))).astype(np.int64)
+    vals = row[starts]
+    out = bytearray()
+    i = 0
+    nrun = len(lens)
+    while i < nrun:
+        L = int(lens[i])
+        if L >= 3:
+            v = int(vals[i])
+            while L > 0:
+                k = min(L, 128)
+                if k >= 3:
+                    out.append(257 - k)
+                    out.append(v)
+                else:
+                    out.append(k - 1)
+                    out += bytes([v]) * k
+                L -= k
+            i += 1
+        else:
+            lit = bytearray()
+            while i < nrun and lens[i] < 3:
+                lit += bytes([int(vals[i])]) * int(lens[i])
+                i += 1
+                if len(lit) >= 128:
+                    break
+            for j in range(0, len(lit), 128):
+                c = lit[j:j + 128]
+                out.append(len(c) - 1)
+                out += c
+    return bytes(out)
+
+
+def _rle_row(row):
+    """行内自适应：变化多的行走 literal（快），变化少的行走精细 run（小）。"""
+    n = len(row)
+    if n == 0:
+        return b''
+    if n < 64:
+        return _rle_row_fine(row)
+    nch = int((row[1:] != row[:-1]).sum())
+    if nch * 16 > n:          # 细节行：平均每 16 像素就有跳变
+        return _literal(row)
+    return _rle_row_fine(row)
+
+
+def unpackbits_row(buf, n):
+    """PackBits 解码（仅用于自测）。"""
+    out = bytearray()
+    i = 0
+    while i < len(buf):
+        h = buf[i]
+        i += 1
+        if h < 128:
+            cnt = h + 1
+            out += buf[i:i + cnt]
+            i += cnt
+        elif h > 128:
+            cnt = 257 - h
+            out += bytes([buf[i]]) * cnt
+            i += 1
+    return bytes(out[:n])
+
+
+def _chan_block(plane, compress):
+    """单通道「compression + 行长度表 + 数据」块。供单通道调试/自测；
+    主流程 build_psd 内联同一套编码（图层与合成图共用一次行编码结果）。"""
+    H = plane.shape[0]
+    if compress == 0:
+        return struct.pack('>H', 0) + np.ascontiguousarray(plane, np.uint8).tobytes()
+    rows = [_rle_row(plane[y]) for y in range(H)]
+    table = b''.join(struct.pack('>H', len(r)) for r in rows)
+    return struct.pack('>H', 1) + table + b''.join(rows)
+
+
+def _res_dpi(dpi):
+    """Image Resource 1005 ResolutionInfo：hRes(16.16) hUnit widthUnit vRes vUnit heightUnit。"""
+    v = int(round(float(dpi) * 65536))
+    return struct.pack('>IHHIHH', v, 1, 1, v, 1, 1)
+
+
+def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
+    """构建 PSD 字节流。cmyk8: (H,W,4) uint8；alpha8: (H,W) uint8（255=不透明）。"""
+    cmyk8 = np.ascontiguousarray(cmyk8, np.uint8)
+    alpha8 = np.ascontiguousarray(alpha8, np.uint8)
+    H, W = alpha8.shape
+    assert cmyk8.shape == (H, W, 4), (cmyk8.shape, (H, W, 4))
+
+    chan_ids = [-1, 0, 1, 2, 3]
+    # 关键：PSD 里 CMYK 通道是**反相存储**的（255 = 0% 墨量）。
+    # 不反相 → PS 打开后颜色正好相反（白变黑、青变红）。alpha 不反相。
+    inv = 255 - cmyk8
+    planes = [alpha8, inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
+
+    # 每个平面的行编码只算一次：图层通道用「表+数据」，合成图用「全部表+全部数据」
+    if compress == 0:
+        blocks = [struct.pack('>H', 0) + np.ascontiguousarray(p, np.uint8).tobytes() for p in planes]
+        img = struct.pack('>H', 0) + b''.join(b[2:] for b in blocks)
+    else:
+        plane_rows = [[_rle_row(p[y]) for y in range(H)] for p in planes]
+        chan_table = [b''.join(struct.pack('>H', len(r)) for r in rows) for rows in plane_rows]
+        chan_data = [b''.join(rows) for rows in plane_rows]
+        blocks = [struct.pack('>H', 1) + chan_table[i] + chan_data[i]
+                  for i in range(len(planes))]
+        # PSD 规范：image data 的 RLE 是「所有行（rows×channels）的字节计数先全部排列，再全部数据」
+        all_rows = [r for rows in plane_rows for r in rows]
+        img = struct.pack('>H', 1)
+        img += b''.join(struct.pack('>H', len(r)) for r in all_rows)
+        img += b''.join(all_rows)
+
+    # 图层记录
+    rec = struct.pack('>4i', 0, 0, H, W)
+    rec += struct.pack('>H', len(chan_ids))
+    for cid, blk in zip(chan_ids, blocks):
+        rec += struct.pack('>hI', cid, len(blk))
+    rec += b'8BIM' + b'norm'
+    rec += struct.pack('>BBBB', 255, 0, 0, 0)      # opacity, clipping, flags, filler
+    extra = struct.pack('>I', 0)                   # layer mask data
+    extra += struct.pack('>I', 0)                  # blending ranges
+    extra += _pascal(name, 4)
+    rec += struct.pack('>I', len(extra)) + extra
+
+    layer_info = struct.pack('>h', 1) + rec + b''.join(blocks)
+    if len(layer_info) % 2:
+        layer_info += b'\x00'
+    # Layer and Mask Information 是「长度前缀 + body」：body = layer info + global mask info
+    lm_body = struct.pack('>I', len(layer_info)) + layer_info
+    lm_body += struct.pack('>I', 0)                # global layer mask info（空）
+    if len(lm_body) % 2:
+        lm_body += b'\x00'
+    layer_and_mask = struct.pack('>I', len(lm_body)) + lm_body
+
+    # 头
+    hdr = PSD_SIG + struct.pack('>H', 1) + b'\x00' * 6
+    hdr += struct.pack('>HIIHH', len(chan_ids), H, W, 8, MODE_CMYK)
+    color_mode = struct.pack('>I', 0)
+
+    res = b''
+    if icc_bytes:
+        res += _res(1039, icc_bytes, '')
+    res += _res(1005, _res_dpi(dpi), '')
+    if len(res) % 2:
+        res += b'\x00'
+    resources = struct.pack('>I', len(res)) + res
+
+    return hdr + color_mode + resources + layer_and_mask + img
+
+
+def write_psd(path, cmyk01, alpha01, icc_bytes=None, name='CMYK', compress=1, dpi=300):
+    """cmyk01: (H,W,4) float 0..1 或 uint8；alpha01: (H,W) float 0..1 或 uint8。"""
+    cmyk01 = np.asarray(cmyk01)
+    alpha01 = np.asarray(alpha01)
+    cmyk8 = (cmyk01 if cmyk01.dtype == np.uint8
+             else (np.clip(cmyk01, 0, 1) * 255.0).round().astype(np.uint8))
+    alpha8 = (alpha01 if alpha01.dtype == np.uint8
+              else (np.clip(alpha01, 0, 1) * 255.0).round().astype(np.uint8))
+    data = build_psd(cmyk8, alpha8, icc_bytes, name, compress, dpi)
+    with open(path, 'wb') as f:
+        f.write(data)
+    return len(data)

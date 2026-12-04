@@ -1,0 +1,32 @@
+# ---- 本仓库不分发 ICC 与 LUT ----
+*.icc
+*.icm
+*.npz
+# 用户自己构建的 LUT 目录
+luts/
+# 构建产物 / 打包产物
+build/
+dist/
+*.spec.bak
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 内部资料 / 本地备份（不要提交）
+*_before_*
+*_v5.1*
+SKILL.md
+REFERENCE_2027Supplement.md
+PUBLISH_PLAN.md
+
+# 输出
+out/
+output/
+_cmyk_app_log.txt
+run_config.json
+
+# 系统
+Thumbs.db
+.DS_Store
