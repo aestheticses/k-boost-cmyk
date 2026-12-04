@@ -4,6 +4,7 @@
 
 Re-separate images for a **given CMYK print condition** while keeping the colour (Lab) essentially unchanged. Much of the CMY is replaced by black (K), which **cuts total ink coverage (TAC)**, saves ink, dries faster, and keeps large grey/white areas on a mostly-K separation with a small CMY trim instead of turning muddy.
 
+<br>
 
 ## 和传统 GCR 有什么不同 ｜ How it differs from GCR
 
@@ -33,6 +34,7 @@ This tool does not take that route: it **solves Lab→CMYK directly** and stores
 
 **The practical difference**: GCR swaps one K curve for the whole image, so one hue follows one rule in highlights, shadows and saturated areas. This tool decides K **per colour point** — wood tones can keep more cyan, light greys can take a small CMY cushion against banding, shadows can take more K — with every point still bound by a ΔE constraint.
 
+<br>
 
 ## 两个版本 ｜ Two editions
 
@@ -55,6 +57,7 @@ Nine-panel comparison: the top row is the rendered result (both CMYK images conv
 
 ![GUI](docs/images/gui.png)
 
+<br>
 
 ## 适用场景 ｜ When to use it
 
@@ -70,6 +73,7 @@ Product catalogues and interior shots going to a CMYK press, typical triggers:
 - **The press has poor grey balance**: a grey built from C+M+Y is fragile — dot gain, register error or ink drift alone will make it mottle or shift. With a mostly-K grey plus a small CMY trim, the grey depends on one plate and is far more stable. Print shops often ask for this; this tool automates it while holding Lab
 - **The client asks you not to change the colour**: images with lots of grey/white background (walls, light-grey panels) most easily go dirty or band under aggressive GCR — that is what this tool is tuned for
 
+<br>
 
 ## 它不是什么 ｜ What it is not
 
@@ -77,6 +81,7 @@ Product catalogues and interior shots going to a CMYK press, typical triggers:
 
 Not a general colour-management replacement — it does one job: K-boost separation against the target ICC **you** supply. It ships **no ICC profile and no LUT** (you build the LUT once from your own profile, ~12 min). It makes no claim of being a perfect GCR engine: the two-path tuning targets product/interior photography, not fine-art or spot-colour work.
 
+<br>
 
 ## 原理 ｜ How it works
 
@@ -163,6 +168,7 @@ BUILD_LUT(target_ICC, which = lo | hi)
 
 No transparency → CMYK JPEG (q100 4:4:4, target ICC embedded, 8-bit Bayer dither); with transparency → CMYK + alpha PSD written by the built-in writer, no Photoshop required.
 
+<br>
 
 ## 安装 ｜ Install
 
@@ -178,6 +184,7 @@ pip install torch           # 可选：GPU 加速 LUT 插值 / optional GPU acce
 
 Python 3.10+. The lcms2 runtime is bundled on Windows (`scripts/liblcms2-2.dll`).
 
+<br>
 
 ## 三步上手 ｜ Quick start
 
@@ -210,6 +217,7 @@ python gui/app.py     # 图形界面 / GUI
 
 Full details (where to find profiles, build times, when a rebuild is required): [docs/icc-workflow.md](docs/icc-workflow.md)
 
+<br>
 
 ## 参数 ｜ Parameters
 
@@ -220,6 +228,7 @@ Full details (where to find profiles, build times, when a rebuild is required): 
 - [docs/switches.zh.md](docs/switches.zh.md)
 - [docs/switches.en.md](docs/switches.en.md)
 
+<br>
 
 ## 实测数据 ｜ Verified numbers
 
@@ -238,6 +247,7 @@ Japan Color 2001 Coated, standard flow (noise + dither + step softening all on):
 
 Building the same LUT twice gives **byte-identical output (md5 match)**. Building with a different profile (US Web Coated SWOP v2) also produces a healthy LUT (no NaN, K row-step p99 ≈ 0.028, TAC capped, sane boundaries); cross-condition ΔE is naturally larger.
 
+<br>
 
 ## 许可 ｜ License
 
@@ -245,6 +255,7 @@ Building the same LUT twice gives **byte-identical output (md5 match)**. Buildin
 
 **GPL-3.0-only**, see [LICENSE](LICENSE). Third-party components and the "no bundled ICC/LUT" policy are described in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
+<br>
 
 ## 状态 ｜ Status
 
