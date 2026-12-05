@@ -43,7 +43,7 @@ for _p in _TORCH_SUBMOD_PKGS:
 hiddenimports = [
     'lcms16', 'kboost', 'pipeline', 'lut_cmyk', 'lut_cyl', 'lut_backend',
     'psdread', 'psdwrite', 'srgb_lab', 'icc_tools', 'build_lut',
-    'core', 'config', 'selftest',
+    'core', 'config', 'selftest', 'headless',
     'filelock', 'fsspec', 'jinja2',
 ] + _TORCH_STDLIB
 tmp_ret = collect_all('tkinterdnd2')

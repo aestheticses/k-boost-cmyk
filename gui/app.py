@@ -885,6 +885,9 @@ def run_selftest():
 
 
 if __name__ == '__main__':
+    if '--convert' in sys.argv:
+        import headless
+        sys.exit(headless.main())
     if '--selftest' in sys.argv:
         sys.exit(run_selftest())
     main()
