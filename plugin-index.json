@@ -23,11 +23,11 @@
             "homepage": "https://github.com/aestheticses/k-boost-cmyk",
             "versions": [
                 {
-                    "publishTimestamp": 1796495277,
+                    "publishTimestamp": 1796496268,
                     "source": {
                         "path": "dsh-bundle",
                         "url": "https://github.com/aestheticses/k-boost-cmyk",
-                        "commit": "bfd4b8dce071d5c66189cbebd9873bf4cbed1e01",
+                        "commit": "259a88a46ce3f3eaedb3da86c6f6e303c0fe8b5d",
                         "type": "git"
                     },
                     "engines": {
