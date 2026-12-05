@@ -356,9 +356,9 @@ Building the same LUT twice gives **byte-identical output (md5 match)**. Buildin
 
 ## 许可 ｜ License
 
-**GPL-3.0-only**，见 [LICENSE](LICENSE)。第三方组件与「不附带 ICC/LUT」的说明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+**GPL-3.0-or-later**，见 [LICENSE](LICENSE)。第三方组件与「不附带 ICC/LUT」的说明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**GPL-3.0-only**, see [LICENSE](LICENSE). Third-party components and the "no bundled ICC/LUT" policy are described in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+**GPL-3.0-or-later**, see [LICENSE](LICENSE). Third-party components and the "no bundled ICC/LUT" policy are described in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 <br>
 
