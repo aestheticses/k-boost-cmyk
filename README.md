@@ -1,4 +1,8 @@
-# k-boost-cmyk ｜ 提黑保色转 CMYK
+# k-boost-cmyk ｜ 增强黑版 · 提黑保色转 CMYK（GCR）
+
+> **常搜关键词 ｜ Keywords**：增强黑版、黑版增强、黑版加深、提黑保色、增黑、加黑、GCR（灰成分替代）、UCR、RGB转CMYK、RGB 转 CMYK、转CMYK、印刷分色、分色工具、降 TAC、总墨量控制、油墨节省、单色黑、单黑分色、Japan Color 2001 Coated、Japan CMYK、ICC 分色、透明 CMYK PSD、印刷前处理、印前分色、K 版增强、黑版雕刻、CMYK 转换工具、开源分色工具、RGB 转 Japan CMYK、GCR 工具、分色方案。
+>
+> black plate enhancement, black plate boost, K-plate boost, GCR (gray component replacement), UCR, RGB to CMYK, RGB→CMYK conversion, CMYK separation tool, ink optimization, ink saving, TAC (total ink coverage) reduction, single-black separation, Japan Color 2001 Coated, Japan CMYK, ICC-based separation, transparent CMYK PSD, prepress separation, open-source CMYK converter, K boost, rich black separation.
 
 把图片按**指定的 CMYK 印刷条件**重新分色：保持 Lab 颜色基本不变，同时把大量 CMY 换成黑版（K），从而**降低总墨量（TAC）**、更省油墨、干燥更快，并让大面积灰白区以「单色黑为主 + 少量 CMY 修正」的方式分色，避免灰部发脏。
 
