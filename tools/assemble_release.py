@@ -35,7 +35,7 @@ SKILL_PUBLISH = 'tools/skill_publish.md'
 # 使 `dsh plugin add <repo>` 指向包根（dsh.so L3「安装规格指向包根」要求）。
 PUBLISH_PACKAGE_JSON = {
     'name': 'k-boost-cmyk-skill',
-    'version': '1.0.0',
+    'version': '0.0.0',   # 主流程写入时用 VERSION 覆盖（与 Release 版本号一致）
     'description': 'DSH skill bundle: 增强黑版 / 提黑保色转 CMYK（GCR，单色黑为主 + 少量 CMY 修正）——RGB/CMYK → Japan Color 2001 Coated 印刷分色',
     'type': 'module',
     'main': './dsh-bundle/index.js',
@@ -160,8 +160,10 @@ def assemble(src, rel_root, version=VERSION, copy_exe=True, make_zip=True,
             print('  + dsh-bundle/skills/k-boost-cmyk/SKILL.md（副本同步）')
     else:
         print('  MISSING 发布版 SKILL.md：%s' % SKILL_PUBLISH)
+    pkg_json = dict(PUBLISH_PACKAGE_JSON)
+    pkg_json['version'] = version
     with open(os.path.join(pkg, 'package.json'), 'w', encoding='utf-8') as fh:
-        json.dump(PUBLISH_PACKAGE_JSON, fh, ensure_ascii=False, indent=2)
+        json.dump(pkg_json, fh, ensure_ascii=False, indent=2)
         fh.write('\n')
     n += 1
     print('  + package.json（bundle 转发清单）')
