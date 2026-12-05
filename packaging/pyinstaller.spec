@@ -19,6 +19,7 @@ S = os.path.join(ROOT, 'scripts') + os.sep
 
 datas = [
     (os.path.join(ROOT, 'packaging', 'no_gpu_probe.txt'), '.'),
+    (S + 'psd_extra_resources.bin', 'scripts'),
 ]
 binaries = [(S + 'liblcms2-2.dll', 'scripts')]
 hiddenimports = [

@@ -16,7 +16,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))
 S = os.path.join(ROOT, 'scripts') + os.sep
 
-datas = []
+datas = [(S + 'psd_extra_resources.bin', 'scripts')]
 binaries = [(S + 'liblcms2-2.dll', 'scripts')]
 
 _SKIP_STD = {'antigravity', 'this', 'turtle', 'turtledemo', 'idlelib', 'test',

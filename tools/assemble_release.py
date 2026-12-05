@@ -53,6 +53,7 @@ SCRIPTS = [
     'lcms16.py', 'kboost.py', 'pipeline.py', 'lut_cmyk.py', 'lut_cyl.py',
     'lut_backend.py', 'psdread.py', 'psdwrite.py', 'srgb_lab.py',
     'icc_tools.py', 'build_lut.py', 'selftest.py', 'headless.py',
+    'psd_extra_resources.bin',
 ]
 # 这些目录整目录拷贝（会自动跳过 __pycache__ / *.pyc）
 DIRS = ['cli', 'docs', 'tools', 'packaging', 'gui', 'dsh-bundle', '.github']
