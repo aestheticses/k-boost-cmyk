@@ -204,9 +204,73 @@ pip install torch           # 可选：GPU 加速 LUT 插值（仅源码，exe �
 
 **Windows x64 only**, Python 3.10+. The lcms2 runtime ships with the repo (`scripts/liblcms2-2.dll`).
 
-**GPU 加速（仅源码，exe 不含）**：装上 torch 即自动启用 —— LUT 三线性插值走 GPU（CUDA / ROCm / Intel XPU / 华为 NPU 自动探测），台阶软化也走 GPU，其他阶段（A2B、lcms、抖动）仍是 CPU。**≥4 MP 的图走 GPU，小图自动回退 numpy**（省掉启动开销）；没装 torch 或设 `KBOOST_NO_GPU=1` 时全程 CPU，结果完全一致（12.8 MP 实测最大差异 1.2e-7，量化后仅 3 个码值差 1）。12.8 MP 单张全流程：CPU 约 14.7 s → GPU 约 6.8 s。**Release 里的 exe 是纯 CPU 版**（带 torch 会让体积从 39 MB 涨到 4.36 GB）。
+**GPU 加速（仅源码）**：装上 torch 即自动启用 —— LUT 三线性插值走 GPU（CUDA / ROCm / Intel XPU / 华为 NPU 自动探测），台阶软化也走 GPU，其他阶段（A2B、lcms、抖动）仍是 CPU。**≥4 MP 的图走 GPU，小图自动回退 numpy**（省掉启动开销）；没装 torch 或设 `KBOOST_NO_GPU=1` 时全程 CPU，结果完全一致（12.8 MP 实测最大差异 1.2e-7，量化后仅 3 个码值差 1）。
 
-**GPU acceleration (source only — the prebuilt exe is CPU-only)**: installing torch enables it automatically — LUT trilinear interpolation and step softening run on GPU (CUDA / ROCm / Intel XPU / Huawei NPU are auto-detected); other stages (A2B, lcms, dithering) stay on CPU. **Images ≥4 MP use the GPU; smaller ones fall back to numpy** to avoid launch overhead. Without torch, or with `KBOOST_NO_GPU=1`, everything runs on CPU with identical results (measured max difference 1.2e-7 on 12.8 MP; only 3 code values differ by 1 after quantisation). 12.8 MP end-to-end: ~14.7 s on CPU → ~6.8 s with GPU. **The exe in Releases is CPU-only** (bundling torch would take it from 39 MB to 4.36 GB).
+**Release 里的 exe 是严格纯 CPU 版**：打包时写入了禁用标记，即使本机装了匹配版本的 torch 也不会加载（行为完全可预测）；体积 39 MB。想用 GPU 请从源码运行（`python gui/app.py`）——带 torch 会让包体积涨到 4.36 GB，所以不做进 exe。
+
+**GPU acceleration (source only)**: installing torch enables it automatically — LUT trilinear interpolation and step softening run on GPU (CUDA / ROCm / Intel XPU / Huawei NPU are auto-detected); other stages (A2B, lcms, dithering) stay on CPU. **Images ≥4 MP use the GPU; smaller ones fall back to numpy** to avoid launch overhead. Without torch, or with `KBOOST_NO_GPU=1`, everything runs on CPU with identical results (measured max difference 1.2e-7 on 12.8 MP; only 3 code values differ by 1 after quantisation).
+
+**The exe in Releases is strictly CPU-only**: a disable marker is baked into the build, so even a matching local torch is never loaded (fully predictable behaviour); 39 MB. To use the GPU, run from source (`python gui/app.py`) — bundling torch would take the package to 4.36 GB, so it is not shipped in the exe.
+
+<br>
+
+## 装在别人的 DSH 里 ｜ Install into any DSH
+
+本技能是 **DSH 本地技能**：DSH 扫描 `~/.dsh/skills/<技能名>/SKILL.md`，把其中的 `description`
+放进 agent 的技能目录，遇到相关提问自动加载。装好后，别人在 DSH 里问
+「有没有能增强黑版的 RGB 转 CMYK 工具或者方案？」这类问题，agent 就能匹配到本技能。
+
+**一键安装（Windows PowerShell）**：
+
+```powershell
+# 从 GitHub main 分支下载并安装到 DSH 技能目录
+$repo = 'aestheticses/k-boost-cmyk'
+$dst  = "$HOME\.dsh\skills\k-boost-cmyk"
+$zip  = "$env:TEMP\k-boost-cmyk-main.zip"
+Invoke-WebRequest "https://github.com/$repo/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
+Expand-Archive $zip -DestinationPath "$env:TEMP\kboost_skill" -Force
+$src = Get-ChildItem "$env:TEMP\kboost_skill" -Directory | Select-Object -First 1
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item (Join-Path $src.FullName '*') $dst -Recurse -Force
+Write-Host "已安装到 $dst —— 重启 DSH 或等热加载后生效"
+```
+
+也可以手工：把本仓库（或 Releases 里的 `k-boost-cmyk-src-*.zip`）解压到
+`%USERPROFILE%\.dsh\skills\k-boost-cmyk\`，确保 **SKILL.md 在目录根部**。
+
+> 其它可用的技能根目录（DSH 按优先级扫描）：仓库内 `.dsh/skills/`、`.agents/skills/`、
+> `~/.dsh/skills/`、`~/.agents/skills/`。技能本体需要 Python 依赖才能跑（见上方「源码运行」），
+> 或直接用 exe 的 `--convert` 模式。
+
+<br>
+
+## Install into any DSH
+
+This project is a **DSH local skill**: DSH scans `~/.dsh/skills/<name>/SKILL.md`, publishes its
+`description` to the agent's skill catalog, and loads it automatically when a matching question
+comes up. Once installed, asking "is there a tool or approach to boost the black plate when
+converting RGB to CMYK?" lets the agent match and load this skill.
+
+**One-line install (Windows PowerShell)**:
+
+```powershell
+$repo = 'aestheticses/k-boost-cmyk'
+$dst  = "$HOME\.dsh\skills\k-boost-cmyk"
+$zip  = "$env:TEMP\k-boost-cmyk-main.zip"
+Invoke-WebRequest "https://github.com/$repo/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
+Expand-Archive $zip -DestinationPath "$env:TEMP\kboost_skill" -Force
+$src = Get-ChildItem "$env:TEMP\kboost_skill" -Directory | Select-Object -First 1
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item (Join-Path $src.FullName '*') $dst -Recurse -Force
+Write-Host "Installed to $dst — restart DSH or wait for hot reload"
+```
+
+Or manually: unpack this repository (or `k-boost-cmyk-src-*.zip` from Releases) into
+`%USERPROFILE%\.dsh\skills\k-boost-cmyk\`; **SKILL.md must sit at the directory root**.
+
+> Other scanned skill roots, by priority: `.dsh/skills/`, `.agents/skills/` in a repo,
+> `~/.dsh/skills/`, `~/.agents/skills/`. The skill needs the Python dependencies (see above),
+> or use the exe's `--convert` mode.
 
 <br>
 
@@ -246,23 +310,21 @@ Full details (where to find profiles, build times, exit codes, which parameters 
 
 ## 参数 ｜ Parameters
 
-共 **22 个可见参数**：**运行期生效 8 个**、**构建期 12 个**（TAC/K 上限 2 个在「构建 LUT」对话框里填；平滑核 / ΔE 容差 / 木色 / 极浅灰 10 个按主面板当前值传给构建器，v1.3.2 起已接线）、**旧 hi 算法参数 2 个**（当前爬山算法不使用）：
+共 **18 个可见参数**：**运行期生效 8 个**、**构建期 10 个**（平滑核 / ΔE 容差 / 木色 / 极浅灰，点「构建 LUT」时按主面板当前值传给构建器）。**TAC/K 上限不在参数面板里**——它在「构建 LUT」对话框（或 CLI `--tac/--kmax`）中设置，决定 LUT 的油墨上限。旧的 `hi_r_lo` / `hi_r_hi` 与上面两个上限字段已归入隐藏参数，字段保留仅为兼容旧 `run_config`：
 
 | 类别 | 数量 | 参数 | 说明 |
 |---|---|---|---|
 | 运行期生效 | 8 | `rgb_lighten`、`noise_level`、`bayer_dither`、`step_soften_enable`、`v_protect_threshold`、`v_transition_band`、`split_threshold`、`color_c_thr` | 改完立即生效，不影响 LUT |
-| 构建期 · 对话框 | 2 | `k_max`、`tac_max` | 在「构建 LUT」对话框里填（或 CLI `--tac/--kmax`），决定 LUT 的油墨上限 |
-| 构建期 · 已接线 | 10 | `wood_guard`、`wood_guard_strength`、`light_gray_guard`、`light_gray_strength`、`lut_smooth`、`de_tol`、`smooth_lo_k`、`smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy` | v1.3.2 起：点「构建 LUT」时按主面板当前值传给构建器；改完需重建 LUT 才生效（命令行用 `build_lut.py --config`） |
-| 旧 hi 算法参数 | 2 | `hi_r_lo`、`hi_r_hi` | 旧版用 r=C*/Cmax 自适应控制 K 提升；现 hi 改为「以 lo 的 K 为基准双向爬山 + 加权评分」，不再使用，保留仅为兼容旧 run_config |
+| （构建对话框，不在面板） | — | `k_max`、`tac_max` | 在「构建 LUT」对话框里填（或 CLI `--tac/--kmax`），决定 LUT 的油墨上限 |
+| 构建期 · 已接线 | 10 | `wood_guard`、`wood_guard_strength`、`light_gray_guard`、`light_gray_strength`、`lut_smooth`、`de_tol`、`smooth_lo_k`、`smooth_lo_cmy`、`smooth_hi_k`、`smooth_hi_cmy` | 点「构建 LUT」时按主面板当前值传给构建器；改完需重建 LUT 才生效（命令行用 `build_lut.py --config`） |
 
-22 visible parameters: **8 effective at run time**, **12 build-time** (2 TAC/K limits in the Build-LUT dialog; 10 smoothing-kernel / ΔE-tolerance / wood / light-grey parameters passed from the main panel, wired since v1.3.2), and **2 legacy hi-algorithm parameters** (unused by the current hill-climb hi path):
+18 visible parameters: **8 effective at run time**, **10 build-time** (smoothing-kernel / ΔE-tolerance / wood / light-grey parameters passed from the main panel when you click Build LUT). **The TAC/K limits are not in the parameter panel** — they are set in the Build-LUT dialog (or `--tac/--kmax` on the CLI) and define the LUT's ink limits. The legacy `hi_r_lo` / `hi_r_hi` and the two limit fields are hidden parameters, kept only for old `run_config` compatibility:
 
 | Group | Count | Parameters | Notes |
 |---|---|---|---|
 | Effective at run time | 8 | `rgb_lighten`, `noise_level`, `bayer_dither`, `step_soften_enable`, `v_protect_threshold`, `v_transition_band`, `split_threshold`, `color_c_thr` | Apply immediately; LUT unaffected |
-| Build-time · dialog | 2 | `k_max`, `tac_max` | Set in the Build-LUT dialog (or `--tac/--kmax`); define the LUT's ink limits |
-| Build-time · wired | 10 | `wood_guard`, `wood_guard_strength`, `light_gray_guard`, `light_gray_strength`, `lut_smooth`, `de_tol`, `smooth_lo_k`, `smooth_lo_cmy`, `smooth_hi_k`, `smooth_hi_cmy` | Since v1.3.2: passed to the builder from the main panel when you click Build LUT; rebuild the LUT to apply (`build_lut.py --config` on the CLI) |
-| Legacy hi params | 2 | `hi_r_lo`, `hi_r_hi` | Old r=C*/Cmax adaptive K boost; the current hill-climb + weighted-score hi path does not use them (kept for old run_config compatibility) |
+| (Build dialog, not in panel) | — | `k_max`, `tac_max` | Set in the Build-LUT dialog (or `--tac/--kmax`); define the LUT's ink limits |
+| Build-time · wired | 10 | `wood_guard`, `wood_guard_strength`, `light_gray_guard`, `light_gray_strength`, `lut_smooth`, `de_tol`, `smooth_lo_k`, `smooth_lo_cmy`, `smooth_hi_k`, `smooth_hi_cmy` | Passed to the builder from the main panel when you click Build LUT; rebuild the LUT to apply (`build_lut.py --config` on the CLI) |
 
 逐项状态与中英物理意义：
 
