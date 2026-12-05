@@ -763,6 +763,23 @@ def load_image(path, use_ps=False):
         return arr[..., :3], arr[..., 3], None, warns, (cm == 4), src_lab, None, None, None
     im = ImageOps.exif_transpose(Image.open(path))   # EXIF Orientation=6/8 的源先转正（无 EXIF 时无副作用）
     icc = im.info.get('icc_profile')
+    if im.mode == 'LAB':
+        # Lab 色彩空间 TIFF（PS 可保存）：像素数值不是 RGB，必须用 lcms 转 sRGB；
+        # 其内嵌 ICC 是 Lab profile，绝不能当 RGB 源 profile 传给下游（否则 create transform failed）。
+        try:
+            from PIL import ImageCms
+            tr = ImageCms.buildTransform(ImageCms.createProfile('LAB'),
+                                         ImageCms.createProfile('sRGB'), 'LAB', 'RGB')
+            im = ImageCms.applyTransform(im, tr)
+            warns.append('Lab 色彩空间源：已用 lcms 转 sRGB')
+        except Exception as e:
+            raise RuntimeError('不支持 Lab 色彩空间的图像（lcms 转换失败：%r）' % e)
+        rgb = np.array(im)
+        return (rgb, np.full(rgb.shape[:2], 255, np.uint8), None, warns, False,
+                _sample_rgb_lab(rgb), None, None, None)
+    if icc and im.mode not in ('RGB', 'RGBA', 'P', 'PA', 'CMYK'):
+        # 灰度/索引等非 RGB 模式的内嵌 ICC 不能当「源 RGB profile」用（会创建 transform 失败）
+        icc = None
     if im.mode == 'CMYK':
         cmyk8 = np.array(im.convert('CMYK'))
         cmyk_flat = np.ascontiguousarray(cmyk8, np.uint8).reshape(-1, 4)
