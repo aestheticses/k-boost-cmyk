@@ -4,16 +4,16 @@
 为什么自己写：pytoshop 写出的 PSD Photoshop 打开错色/全黑（通道顺序与合成数据不可控），
 而 PS 脚本方案每次都要启动 Photoshop（批量时慢、易被占用、易崩）。
 
-结构（v1.3.1 起）：
-  Header: channels=4, depth=8, mode=4(CMYK)   ← 图像数据段只存 4 个颜色通道
+结构（与 Photoshop 保存的文档同构）：
+  Header: channels=5（有透明）/ 4（无透明）, depth=8, mode=4(CMYK)
   Color Mode Data: 空
   Image Resources: ICC profile（resource 1039）
   Layer and Mask Info: 1 个普通图层，通道 id 顺序 = 0,1,2,3(C,M,Y,K) + -1(alpha)
-  Image Data: 4 个平面（C,M,Y,K，反相存储；透明只存在于图层通道）
+  Image Data: 5 个平面（C,M,Y,K 反相存储 + alpha 不反相）；无透明时退化为 4 个平面
 
-注意：合成图段不含 alpha（header channels=4）。Photoshop / InDesign 解析图层时用图层
-的 -1 通道还原透明；但只读合成图的下游（如本仓库 psdread.read_composite）拿不到 alpha，
-会按不透明处理（需要透明请读图层段）。
+注意：有透明时合成图段含 alpha（header channels=5），与 Photoshop 保存的透明 CMYK 文档
+一致——PS / InDesign / 只读合成图的下游都能直接拿到 alpha；无透明时 channels=4
+（PS 对不透明文档同样不存 alpha 通道）。
 
 压缩：默认 RLE（PackBits）。逐行独立编码，行内自适应：
   - 细节多的行 → 全 literal 快路径（合法 PackBits，几乎不膨胀）
@@ -158,29 +158,46 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
     H, W = alpha8.shape
     assert cmyk8.shape == (H, W, 4), (cmyk8.shape, (H, W, 4))
 
-    # 通道 ID 顺序必须与 PSD 规范/Photoshop 一致：0,1,2,3 = C,M,Y,K，-1 = alpha 在最后。
+    # 与 Photoshop 保存的文档同构：有透明 → 合成图（Image Data 段）为 5 通道
+    # （C,M,Y,K + alpha）；无透明 → 4 通道（PS 对不透明文档同样不存 alpha 通道）。
+    # 图层通道 ID 顺序必须与 PSD 规范/Photoshop 一致：0,1,2,3 = C,M,Y,K，-1 = alpha 在最后。
     # 修 v1.3.0 及之前：写成 [-1,0,1,2,3] 会把合成图的 A 当 C、C 当 M……下游（InDesign /
     # psd-tools / 系统预览）读合成图时颜色全错（实测纯黑读成纯白）。Photoshop 按通道 ID
     # 解析图层，所以错序在 PS 里看不出来，问题一直隐身。
-    chan_ids = [0, 1, 2, 3, -1]      # 图层通道：0-3 颜色 + -1 透明（PSD 规范顺序）
-    N_COLOR = 4                       # 图像数据段只存 CMYK 4 个通道（透明在图层通道里）
+    has_alpha = bool(np.any(alpha8 < 255))
+    n_layer = 5 if has_alpha else 4   # 图层通道数（颜色 4 + alpha 可选）
+    n_syn = 5 if has_alpha else 4     # 合成图通道数（与 PS 一致）
     # 关键：PSD 里 CMYK 通道是**反相存储**的（255 = 0% 墨量）。
     # 不反相 → PS 打开后颜色正好相反（白变黑、青变红）。alpha 不反相。
     inv = 255 - cmyk8
-    planes = [inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3], alpha8]
-
-    # 每个平面的行编码只算一次：图层通道用「表+数据」，合成图用「全部表+全部数据」
-    if compress == 0:
-        blocks = [struct.pack('>H', 0) + np.ascontiguousarray(p, np.uint8).tobytes() for p in planes]
-        img = struct.pack('>H', 0) + b''.join(b[2:] for b in blocks[:N_COLOR])
+    # 合成图（Image Data 段）通道顺序 = C,M,Y,K(,alpha)
+    planes_syn = [inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
+    if has_alpha:
+        planes_syn.append(alpha8)
+    # 图层通道顺序与 Photoshop 一致：有透明时 alpha(-1) 排第一，其余 0,1,2,3
+    if has_alpha:
+        chan_ids = [-1, 0, 1, 2, 3]
+        planes_layer = [alpha8, inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
     else:
-        plane_rows = [[_rle_row(p[y]) for y in range(H)] for p in planes]
-        chan_table = [b''.join(struct.pack('>H', len(r)) for r in rows) for rows in plane_rows]
-        chan_data = [b''.join(rows) for rows in plane_rows]
+        chan_ids = [0, 1, 2, 3]
+        planes_layer = planes_syn
+    n_layer = len(chan_ids)
+
+    # 图层通道：每平面「表+数据」；合成图：全部行计数先排、再全部数据
+    if compress == 0:
+        blocks = [struct.pack('>H', 0) + np.ascontiguousarray(p, np.uint8).tobytes()
+                  for p in planes_layer]
+        img = struct.pack('>H', 0) + b''.join(
+            np.ascontiguousarray(p, np.uint8).tobytes() for p in planes_syn)
+    else:
+        layer_rows = [[_rle_row(p[y]) for y in range(H)] for p in planes_layer]
+        chan_table = [b''.join(struct.pack('>H', len(r)) for r in rows) for rows in layer_rows]
+        chan_data = [b''.join(rows) for rows in layer_rows]
         blocks = [struct.pack('>H', 1) + chan_table[i] + chan_data[i]
-                  for i in range(len(planes))]
+                  for i in range(n_layer)]
         # PSD 规范：image data 的 RLE 是「所有行（rows×channels）的字节计数先全部排列，再全部数据」
-        all_rows = [r for rows in plane_rows[:N_COLOR] for r in rows]
+        syn_rows = [[_rle_row(p[y]) for y in range(H)] for p in planes_syn]
+        all_rows = [r for rows in syn_rows for r in rows]
         img = struct.pack('>H', 1)
         img += b''.join(struct.pack('>H', len(r)) for r in all_rows)
         img += b''.join(all_rows)
@@ -197,7 +214,10 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
     extra += _pascal(name, 4)
     rec += struct.pack('>I', len(extra)) + extra
 
-    layer_info = struct.pack('>h', 1) + rec + b''.join(blocks)
+    # Layer count 为负 = 「第一个 alpha 通道是合并结果（合成图）的透明数据」。
+    # PS 保存透明文档时写负数，打开时因此不把它当独立 Alpha 通道显示（透明体现在图层）；
+    # 写正数会让 PS 把合成图的 alpha 当成文档 Alpha 通道，打开可见多出的通道。
+    layer_info = struct.pack('>h', -1 if has_alpha else 1) + rec + b''.join(blocks)
     if len(layer_info) % 2:
         layer_info += b'\x00'
     # Layer and Mask Information 是「长度前缀 + body」：body = layer info + global mask info
@@ -209,7 +229,7 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
 
     # 头
     hdr = PSD_SIG + struct.pack('>H', 1) + b'\x00' * 6
-    hdr += struct.pack('>HIIHH', N_COLOR, H, W, 8, MODE_CMYK)
+    hdr += struct.pack('>HIIHH', n_syn, H, W, 8, MODE_CMYK)
     color_mode = struct.pack('>I', 0)
 
     res = b''

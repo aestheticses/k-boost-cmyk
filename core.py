@@ -1002,7 +1002,9 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
     lab_c_s = lab_c.reshape(H, W, 3)[ys][:, xs].reshape(-1, 3)
     lab_out_s = kb._cmyk2lab(out_s)
     de_s = np.linalg.norm(lab_out_s - lab_c_s, axis=1)
-    return out, float(de_s.mean()), float(de_s.max()), float(ratio), bool(use_hi)
+    # E 方案（同族 CMYK）实际固定 lo LUT；use_hi 必须随实际路径返回，
+    # 否则输出前缀/报告会误标为 hi（彩度优先）与实际处理不符。
+    return out, float(de_s.mean()), float(de_s.max()), float(ratio), bool(use_hi and not use_e)
 
 
 _DITHER_BLOCK = 256       # 行分块：峰值内存 O(W*block)，不再整图 float64
