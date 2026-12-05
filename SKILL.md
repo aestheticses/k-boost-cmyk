@@ -18,8 +18,8 @@ description: 提黑保色转 CMYK —— 按指定印刷条件（用户自备 IC
 - 当前目录里能看到 `cli/`、`scripts/` → **已有工具，跳过本节**（git clone 的完整仓库就是这种）
 - 只装了技能说明书（`~/.dsh/skills/k-boost-cmyk/` 下没有 `cli/`）→ **先下载工具**：
 
-  - **免安装 GUI**：下载 Release 里的 `k-boost-cmyk-v1.3.3.exe`，双击使用（不需要 Python）
-  - **源码树（命令行 / 自己跑）**：下载 Release 里的 `k-boost-cmyk-src-v1.3.3.zip`，解压后：
+  - **免安装 GUI**：下载 Release 里的 `k-boost-cmyk-v1.3.4.exe`，双击使用（不需要 Python）
+  - **源码树（命令行 / 自己跑）**：下载 Release 里的 `k-boost-cmyk-src-v1.3.4.zip`，解压后：
     ```bash
     pip install -r requirements.txt
     ```
