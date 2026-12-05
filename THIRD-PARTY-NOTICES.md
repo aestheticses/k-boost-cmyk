@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-本工具（k-boost-cmyk）自身代码以 **GPL-3.0-only** 发布。它依赖以下第三方组件，
+本工具（k-boost-cmyk）自身代码以 **GPL-3.0-or-later** 发布。它依赖以下第三方组件，
 各自保留其原始许可；再分发本工具或其 EXE 时请保留本文件。
 
 ## 运行时依赖
