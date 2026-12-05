@@ -1218,15 +1218,19 @@ def collect_files(paths):
 
 def _worker(task):
     src, out_stem, outdir, prefix, extra_warns, use_ps, display, prefix_hi, thr, cfg = task
-    try:
-        r = process_file(src, outdir, prefix, use_ps=use_ps, out_stem=out_stem,
-                         prefix_hi=prefix_hi, low_sat_ratio=thr, cfg=cfg)
-        return dict(file=display or src, ok=True, out=r['out'], transparent=r['transparent'],
-                    de_mean=r['de_mean'], de_max=r['de_max'],
-                    ratio=r.get('ratio', 0.0), use_hi=r.get('use_hi', False),
-                    warns=list(extra_warns) + r.get('warns', []))
-    except Exception as e:
-        return dict(file=display or src, ok=False, err=repr(e), warns=list(extra_warns))
+    last = None
+    # 偶发异常（首批并发冷启动时的竞态）自动重试一次；落盘是 os.replace 原子的，重试安全
+    for _attempt in (1, 2):
+        try:
+            r = process_file(src, outdir, prefix, use_ps=use_ps, out_stem=out_stem,
+                             prefix_hi=prefix_hi, low_sat_ratio=thr, cfg=cfg)
+            return dict(file=display or src, ok=True, out=r['out'], transparent=r['transparent'],
+                        de_mean=r['de_mean'], de_max=r['de_max'],
+                        ratio=r.get('ratio', 0.0), use_hi=r.get('use_hi', False),
+                        warns=list(extra_warns) + r.get('warns', []))
+        except Exception as e:
+            last = e
+    return dict(file=display or src, ok=False, err=repr(last), warns=list(extra_warns))
 
 
 def _estimate_px(path):
