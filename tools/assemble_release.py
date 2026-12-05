@@ -25,6 +25,8 @@ VERSION = '1.3.3'
 TOP_FILES = [
     'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
     '.gitignore', 'requirements.txt', 'config.py', 'core.py',
+    'SKILL.md',          # DSH 技能入口（别人装到 ~/.dsh/skills/ 即可用）
+    'install_skill.ps1', # 一键安装到 ~/.dsh/skills/
 ]
 SCRIPTS = [
     'lcms16.py', 'kboost.py', 'pipeline.py', 'lut_cmyk.py', 'lut_cyl.py',
