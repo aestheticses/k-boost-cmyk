@@ -16,6 +16,7 @@ v1.3 修复2 的改动（C 报告 C03）：
     python tools/assemble_release.py --release-root D:/tmp/rel --no-exe    # 演练，不碰正式 release/
 """
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -25,19 +26,40 @@ VERSION = '1.3.3'
 TOP_FILES = [
     'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
     'requirements.txt', 'config.py', 'core.py',
-    'SKILL.md',          # DSH 技能入口（别人装到 ~/.dsh/skills/ 即可用）
     'install_skill.ps1', # 一键安装到 ~/.dsh/skills/
 ]
+# 发布版 SKILL.md 的单一来源：开发树 SKILL.md 是本机开发版（含本机流程），
+# 不能进发布包；发布树根与 dsh-bundle 内的 SKILL.md 一律从这份复制。
+SKILL_PUBLISH = 'tools/skill_publish.md'
+# 发布树根 package.json：把 dsh-bundle 子目录包装成可安装的 DSH bundle，
+# 使 `dsh plugin add <repo>` 指向包根（dsh.so L3「安装规格指向包根」要求）。
+PUBLISH_PACKAGE_JSON = {
+    'name': 'k-boost-cmyk-skill',
+    'version': '1.0.0',
+    'description': 'DSH skill bundle: 增强黑版 / 提黑保色转 CMYK（GCR，单色黑为主 + 少量 CMY 修正）——RGB/CMYK → Japan Color 2001 Coated 印刷分色',
+    'type': 'module',
+    'main': './dsh-bundle/index.js',
+    'exports': {'.': './dsh-bundle/index.js'},
+    'files': ['dsh-bundle'],
+    'dsh': {'bundle': {'patch': './dsh-bundle/cordis.patch.yml'}},
+    'engines': {'dsh': '>=0.2.0-rc.2'},
+    'keywords': ['dsh-skill', 'cmyk', 'rgb-to-cmyk', 'gcr', 'black-plate',
+                 'japan-color', 'prepress', 'color-conversion'],
+    'license': 'GPL-3.0-or-later',
+    'repository': {'type': 'git',
+                   'url': 'git+https://github.com/aestheticses/k-boost-cmyk.git'},
+}
 SCRIPTS = [
     'lcms16.py', 'kboost.py', 'pipeline.py', 'lut_cmyk.py', 'lut_cyl.py',
     'lut_backend.py', 'psdread.py', 'psdwrite.py', 'srgb_lab.py',
     'icc_tools.py', 'build_lut.py', 'selftest.py', 'headless.py',
 ]
 # 这些目录整目录拷贝（会自动跳过 __pycache__ / *.pyc）
-DIRS = ['cli', 'docs', 'tools', 'packaging', 'gui']
+DIRS = ['cli', 'docs', 'tools', 'packaging', 'gui', 'dsh-bundle', '.github']
 SKIP_DIRS = {'.git', '__pycache__', '.pytest_cache', '.idea', '.vscode'}
 SKIP_SUFFIX = ('.pyc', '.pyo', '.tmp', '.log')
-SKIP_NAMES = {'Thumbs.db', '.DS_Store'}
+# BACKLOG.md 是内部待优化备忘录，不随发布包分发
+SKIP_NAMES = {'Thumbs.db', '.DS_Store', 'BACKLOG.md'}
 
 
 def _skip(name):
@@ -55,6 +77,8 @@ def _expected_rel_paths(src):
     for f in TOP_FILES:
         if os.path.isfile(os.path.join(src, f)):
             exp.add(f)
+    exp.add('SKILL.md')            # 由 tools/skill_publish.md 生成
+    exp.add('package.json')        # 由 PUBLISH_PACKAGE_JSON 生成
     for f in SCRIPTS:
         if os.path.isfile(os.path.join(src, 'scripts', f)):
             exp.add(os.path.join('scripts', f))
@@ -122,12 +146,25 @@ def assemble(src, rel_root, version=VERSION, copy_exe=True, make_zip=True,
         _copy(p, os.path.join(pkg, f))
         n += 1
         print('  +', f)
-        if f == 'SKILL.md':
-            # DSH 插件市场 bundle 内的技能副本，保持与根 SKILL.md 一致
-            bundle_skill = os.path.join(pkg, 'dsh-bundle', 'skills', 'k-boost-cmyk', 'SKILL.md')
-            if os.path.isdir(os.path.dirname(bundle_skill)):
-                _copy(p, bundle_skill)
-                print('  + dsh-bundle/skills/k-boost-cmyk/SKILL.md（副本同步）')
+
+    # 发布版 SKILL.md（单一来源 tools/skill_publish.md）+ 根 package.json
+    skill_src = os.path.join(src, SKILL_PUBLISH)
+    if os.path.isfile(skill_src):
+        _copy(skill_src, os.path.join(pkg, 'SKILL.md'))
+        n += 1
+        print('  + SKILL.md（发布版，来源 %s）' % SKILL_PUBLISH)
+        # DSH 插件市场 bundle 内的技能副本，保持与根 SKILL.md 一致
+        bundle_skill = os.path.join(pkg, 'dsh-bundle', 'skills', 'k-boost-cmyk', 'SKILL.md')
+        if os.path.isdir(os.path.dirname(bundle_skill)):
+            _copy(skill_src, bundle_skill)
+            print('  + dsh-bundle/skills/k-boost-cmyk/SKILL.md（副本同步）')
+    else:
+        print('  MISSING 发布版 SKILL.md：%s' % SKILL_PUBLISH)
+    with open(os.path.join(pkg, 'package.json'), 'w', encoding='utf-8') as fh:
+        json.dump(PUBLISH_PACKAGE_JSON, fh, ensure_ascii=False, indent=2)
+        fh.write('\n')
+    n += 1
+    print('  + package.json（bundle 转发清单）')
 
     print('\n[2/4] scripts/')
     script_n = 0
@@ -219,7 +256,8 @@ def assemble(src, rel_root, version=VERSION, copy_exe=True, make_zip=True,
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description='组装 k-boost-cmyk 发布包')
-    default_src = r'C:\Users\Mirax\.dsh\skills\k-boost-cmyk'
+    # 默认源码根 = 本脚本所在目录的上一级（即仓库根），不写死本机路径
+    default_src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument('--src', default=default_src, help='开发版仓库根目录')
     ap.add_argument('--release-root', default=None,
                     help='release 输出根目录（默认 <src>/release；调试请指向临时目录）')

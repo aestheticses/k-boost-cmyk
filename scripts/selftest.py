@@ -206,12 +206,70 @@ def convert_cmyk_samefam():
     r = core.process_file(cmyk_src, tmp, prefix='st2_', cfg=config.BoostConfig())
     assert r['ok'], r
     assert r.get('use_e'), '同族 CMYK 源应走 E 方案'
+    # 报告一致性：E 方案实际固定 lo LUT，报告/前缀不得标成 hi
+    assert not r.get('use_hi'), 'E 方案应按 lo 路线报告（use_hi 应为 False）'
     im = Image.open(r['out']).convert('CMYK')
     a = np.asarray(im, np.float32) / 255.0
     tac = a.reshape(-1, 4).sum(1).mean() * 100
     assert r['de_mean'] < 2.0
     _CTX['cmyk_out'] = r['out']
     return 'E 方案  ΔE %.2f  TAC %.1f%%' % (r['de_mean'], tac)
+
+
+@case
+def entry_smoke():
+    """公开入口冒烟：所有发布入口至少能解析参数/导入（防「发布了但入口一跑就崩」）。"""
+    if getattr(sys, 'frozen', False):
+        raise _Skip('exe 内无源码入口（GUI/--convert/--selftest 已由其他项覆盖）')
+    import subprocess
+    cases = [
+        ('cli/run.py --help',
+         [sys.executable, os.path.join(ROOT, 'cli', 'run.py'), '--help']),
+        ('cli/build_lut.py --help',
+         [sys.executable, os.path.join(ROOT, 'cli', 'build_lut.py'), '--help']),
+        ('headless import',
+         [sys.executable, '-c', 'import sys; sys.path.insert(0, %r); import headless' % HERE]),
+        ('gui.app import',
+         [sys.executable, '-c', 'import sys; sys.path[:0] = [%r, %r]; import app'
+          % (ROOT, os.path.join(ROOT, 'gui'))]),
+    ]
+    bad = []
+    for name, cmd in cases:
+        rr = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120,
+                           encoding='utf-8', errors='replace')
+        if rr.returncode != 0:
+            bad.append(name)
+    assert not bad, '入口失败：%s' % ', '.join(bad)
+    return '%d 个公开入口冒烟通过' % len(cases)
+
+
+@case
+def convert_formats():
+    """输入格式矩阵：RGB TIF / 16bit 灰度 TIF / CMYK 无 ICC JPG → 输出均为 CMYK JPEG。"""
+    if not _CTX.get('lut_dir'):
+        raise _Skip('依赖 LUT 构建（已跳过）')
+    import core
+    import config
+    tmp = _CTX['tmp']
+    core.configure_target(icc_path=_CTX['icc'], lut_dir=_CTX['lut_dir'])
+    base = Image.open(os.path.join(tmp, 'selftest_rgb.png')).convert('RGB')
+    rgb_tif = os.path.join(tmp, 'fmt_rgb.tif')
+    base.save(rgb_tif)
+    g16_path = os.path.join(tmp, 'fmt_gray16.tif')
+    Image.fromarray(np.asarray(base.convert('L')).astype(np.uint16) * 257).save(g16_path)
+    cmyk_jpg = os.path.join(tmp, 'fmt_cmyk_noicc.jpg')
+    base.convert('CMYK').save(cmyk_jpg, quality=95)
+    outs = []
+    for src in (rgb_tif, g16_path, cmyk_jpg):
+        r = core.process_file(src, tmp, prefix='fmt_', cfg=config.BoostConfig())
+        assert r['ok'], (src, r)
+        out = r['out']
+        assert os.path.isfile(out), out
+        assert out.lower().endswith('.jpg'), (src, out)
+        im = Image.open(out)
+        assert im.mode == 'CMYK', (src, im.mode)
+        outs.append(os.path.basename(out))
+    return 'RGB TIF / 16bit 灰度 / CMYK 无 ICC → %d 个 CMYK JPG' % len(outs)
 
 
 @case
@@ -301,8 +359,9 @@ def run(argv=None):
     print('frozen=%s  icc=%s' % (getattr(sys, 'frozen', False), _CTX['icc']), flush=True)
     print('临时目录: %s\n' % tmp, flush=True)
 
-    for fn in (env_import, env_lcms_dll, env_srgb, lut_build_small,
-               convert_rgb, convert_cmyk_samefam, convert_transparent_psd, gui_smoke):
+    for fn in (env_import, env_lcms_dll, env_srgb, entry_smoke, lut_build_small,
+               convert_rgb, convert_cmyk_samefam, convert_formats,
+               convert_transparent_psd, gui_smoke):
         fn()
 
     total = time.time() - t0

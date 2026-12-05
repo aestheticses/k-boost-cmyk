@@ -16,17 +16,19 @@ k-boost-cmyk.exe --selftest
 
 结果同时打印并写入 `%TEMP%\kboost_selftest_report.txt`；退出码 **0 = 全部 PASS**，**1 = 有 FAIL**。
 
-### 自检项（8 项）
+### 自检项（10 项）
 
 | 项 | 检查内容 | 判定 |
 |---|---|---|
 | `env_import` | numpy / PIL / lcms16 / kboost / pipeline / lut_cyl / lut_cmyk / config / psdread / psdwrite / build_lut 可导入 | 无 ImportError |
 | `env_lcms_dll` | `LCMS()` 实例化 | lcms2 DLL 可加载 |
 | `env_srgb` | sRGB profile 存在 | 路径有效 |
+| `entry_smoke` | 公开入口：cli/run.py --help、cli/build_lut.py --help、headless 导入、gui.app 导入 | 全部退出码 0（exe 内 SKIP） |
 | `lut_build_small` | 用 ICC 构建 32×16 小网格 lo+hi | npz 可加载、dtype uint16、维度正确（约 9 s） |
 | `convert_rgb` | 合成 RGB 图 → CMYK JPEG | 尺寸不变、mode=CMYK、带 ICC、ΔE < 5 |
-| `convert_cmyk_samefam` | CMYK 同族源 → E 方案 | 走 E 路线、ΔE < 2 |
-| `convert_transparent_psd` | RGBA → CMYK+透明 PSD | PSD 可回读、尺寸/通道正确 |
+| `convert_cmyk_samefam` | CMYK 同族源 → E 方案 | 走 E 路线、报告不得标 hi、ΔE < 2 |
+| `convert_formats` | RGB TIF / 16bit 灰度 TIF / CMYK 无 ICC JPG | 输出均为 CMYK JPEG |
+| `convert_transparent_psd` | RGBA → CMYK+透明 PSD | 合成图 5 通道、layer_count=-1、图层通道 [-1,0,1,2,3]（与 Photoshop 同构） |
 | `gui_smoke` | 建窗口、参数控件、控件不越界（exe 下记录「GUI 代码已加载」） | 窗口 ≥1100×600、控件 ≥30、越界 0 |
 
 ### ICC 定位顺序
@@ -60,12 +62,31 @@ k-boost-cmyk.exe --selftest
 | `_review/verify_progress.py` | 构建进度回调单调性与阶段序列 |
 | `_review/gui_layout_check.py` | 单栏布局越界检查（旧脚本，保留参考） |
 
-## 四、发版前检查清单
+## 四、发布前检查（gate，必跑）
 
-- [ ] `python scripts/selftest.py` → 8/8 PASS
-- [ ] `dist_oss\k-boost-cmyk.exe --selftest` → 8/8 PASS（exit 0）
+**一键检查**（发布包结构 + 公开入口冒烟 + selftest + exe + 装包，约 1 分钟）：
+
+```bash
+# 本机全量（有 ICC/LUT 时用环境变量指定）
+set KBOOST_ICC=D:\...\JapanColor2001Coated.icc
+set KBOOST_LUT=D:\...\luts\Japan_Color_2001_Coated
+python tools/release_check.py
+
+# 只做结构 + 入口冒烟（pre-push / CI 用，约 5 秒）
+python tools/release_check.py --quick
+```
+
+检查项：发布包结构（根 `package.json`、`dsh-bundle` 四件套、`cordis.patch.yml` 包名、`SKILL.md` 副本与发布源一致、无本机敏感路径）、公开入口冒烟、selftest、exe（`--selftest` + 透明图转换 + PSD 结构）、DSH 临时 profile 装包识别为 bundle。
+
+**pre-push 钩子**：`hooks/install.ps1` 安装后，`git push` 前自动跑 `--quick`，失败会阻止推送（确需绕过用 `git push --no-verify`）。
+
+**CI**：`.github/workflows/release-check.yml` 在 GitHub Actions（Windows）上跑同样的结构 + 入口 + selftest（CI 无 ICC，LUT 相关项 SKIP）。
+
+## 五、发版前检查清单
+
+- [ ] `python tools/release_check.py` → 全 PASS（WARN 需人工确认）
 - [ ] GUI 手工验收 §二 全过
 - [ ] 发布版 exe 启动日志 `%TEMP%\kboost_gpu_probe.txt` 含 `gpu_probe=disabled(release build)`
 - [ ] 自用 GPU 版启动日志含 `device=cuda`
 - [ ] README / docs/switches 与参数面板一致（18 个可见参数）
-- [ ] `tools/assemble_release.py` 生成的 zip 含 `scripts/selftest.py`
+- [ ] `tools/assemble_release.py` 生成的 zip 含 `scripts/selftest.py` 与根 `package.json`

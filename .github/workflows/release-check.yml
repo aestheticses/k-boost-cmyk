@@ -1,0 +1,25 @@
+name: release-check
+
+# 发布门禁：每次 push / PR 自动跑结构核对 + 公开入口冒烟 + selftest。
+# CI 无 ICC，selftest 的 LUT 相关项会 SKIP（WARN），不计失败；
+# exe 与 DSH 装包测试依赖本机环境，CI 里跳过。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  release-gate:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: python -m pip install --upgrade pip numpy pillow
+
+      - name: Release gate (structure + entry smoke + selftest; no ICC)
+        run: python tools/release_check.py --skip-exe --skip-install
