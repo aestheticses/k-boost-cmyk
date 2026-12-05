@@ -85,8 +85,12 @@ python cli/run.py --out 输出目录 --lut-dir luts/japan2001 \
 
 | 源图 | 输出 |
 |---|---|
-| 无透明 | CMYK **JPEG q100 4:4:4**，嵌入目标 ICC，8bit Bayer 抖动 |
-| 有透明 | **CMYK + alpha PSD**（内置写入器，不经 Photoshop） |
+| 8bit 无透明 | CMYK **JPEG q100 4:4:4**，嵌入目标 ICC，8bit Bayer 抖动 |
+| 8bit 有透明 | **CMYK + alpha PSD**（内置写入器，不经 Photoshop） |
+| **16bit 无透明**（TIFF / 16bit 灰度 PNG 等） | **16bit CMYK TIFF**（`photometric=separated`，嵌入 ICC；不降位） |
+| **16bit 有透明** | **16bit CMYK + alpha PSD**（深度 16、raw；不降位） |
+
+**16bit 源的处理**：全程 16bit，不降位、不加噪点、不做 8bit 台阶软化（原生 16bit 无台阶问题）；分色在 16bit Lab 域进行，输出 16bit CMYK。16bit 输入支持 TIFF 的无压缩 / LZW / Deflate / PackBits 四种压缩（自写解码，不依赖 imagecodecs）以及 16bit 灰度 PNG；16bit RGB PNG 因 Pillow 读取即降位，暂不支持（请存 TIFF）。
 
 低饱和/高饱和的前缀分开设（`--prefix` / `--prefix-hi`），文件名按实际走的路线自动选前缀。
 

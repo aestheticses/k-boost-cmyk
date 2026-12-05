@@ -207,6 +207,11 @@ class KBooster:
         f16 = f.round().astype(np.uint16)
         return lab16_to_float(self.lc.apply(self.t_src2lab, f16, 3))
 
+    def rgb16_to_lab(self, rgb16):
+        """16bit RGB → Lab（16bit lcms 直接转换，不经过 8bit 降位、不加噪）。"""
+        f16 = rgb16.reshape(-1, 3).round().astype(np.uint16)
+        return lab16_to_float(self.lc.apply(self.t_src2lab, f16, 3))
+
     def lab_to_cmyk(self, lab):
         return cmyk16_to_float(self.lc.apply(self.t_lab2dst, float_to_lab16(lab), 4))
 

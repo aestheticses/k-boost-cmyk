@@ -202,6 +202,14 @@ def assemble(src, rel_root, version=VERSION, copy_exe=True, make_zip=True,
                 dircount += 1
     print('  拷贝 %d 个文件' % dircount)
 
+    # 目录拷贝（dsh-bundle 等）会把 [1/4] 已同步好的 bundle SKILL.md 覆盖成开发树旧副本，
+    # 这里再按单一来源 tools/skill_publish.md 覆盖一次，保证根 SKILL.md 与 bundle 副本逐字节一致。
+    if os.path.isfile(skill_src):
+        bundle_skill = os.path.join(pkg, 'dsh-bundle', 'skills', 'k-boost-cmyk', 'SKILL.md')
+        if os.path.isdir(os.path.dirname(bundle_skill)):
+            _copy(skill_src, bundle_skill)
+            print('  + dsh-bundle/skills/k-boost-cmyk/SKILL.md（目录拷贝后再次同步）')
+
     # ---- 多余文件核对（.git 不算；默认只警告，--prune 删除）----
     extra = [p for p in _walk_pkg(pkg) if p not in expected]
     if extra:

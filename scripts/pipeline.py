@@ -160,17 +160,21 @@ _LAST_ANCHOR = None   # 最近一次提亮用到的 Lmin<pct>，供上层报告
 #   sRGB8→线性 256 项（输入本来就只有 256 种取值）、Y→L* 4096 项、L*→sRGB8 10001 项。
 # 实测 12.8MP 3.95s → 1.49s，与原实现最大差 1 个码值。
 _LIN = None          # uint8 sRGB -> 线性 0..1
+_LIN16 = None        # uint16 sRGB -> 线性 0..1（65536 项，16bit 精确）
 _YL = None           # Y 0..1 -> L*（4096 级，线性插值）
 _LS = None           # L* 0..100（0.01 步）-> sRGB 8bit 浮点
 _LG = None           # L* 网格（10001 点）
 
 
 def _lift_tables():
-    global _LIN, _YL, _LS, _LG
+    global _LIN, _YL, _LS, _LG, _LIN16
     if _LIN is not None:
         return
     x = np.arange(256, dtype=np.float64) / 255.0
     _LIN = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    x16 = np.arange(65536, dtype=np.float64) / 65535.0
+    _LIN16 = np.where(x16 <= 0.04045, x16 / 12.92,
+                      ((x16 + 0.055) / 1.055) ** 2.4).astype(np.float32)
     _YL = _y_to_Lstar(np.arange(4096, dtype=np.float64) / 4095.0).astype(np.float32)
     _LG = np.arange(0.0, 100.0 + 0.005, 0.01, dtype=np.float32)
     _LS = _lin_to_srgb8(_Lstar_to_Y(_LG.astype(np.float64))).astype(np.float32)
@@ -180,6 +184,19 @@ def _lstar_of(rgb8):
     """uint8 RGB → L*（查表版；与逐点计算差 <0.005 L*）。"""
     _lift_tables()
     lin = _LIN[rgb8]
+    Y = (np.float32(0.2126) * lin[..., 0] + np.float32(0.7152) * lin[..., 1] +
+         np.float32(0.0722) * lin[..., 2])
+    q = np.clip(Y, 0.0, 1.0) * np.float32(4095.0)
+    i0 = q.astype(np.int32)
+    fr = q - i0
+    i1 = np.minimum(i0 + 1, 4095)
+    return _YL[i0] * (1.0 - fr) + _YL[i1] * fr
+
+
+def _lstar_of16(rgb16):
+    """uint16 RGB → L*（16bit 精确查表，_lstar_of 的 16bit 对应）。"""
+    _lift_tables()
+    lin = _LIN16[rgb16]
     Y = (np.float32(0.2126) * lin[..., 0] + np.float32(0.7152) * lin[..., 1] +
          np.float32(0.0722) * lin[..., 2])
     q = np.clip(Y, 0.0, 1.0) * np.float32(4095.0)
@@ -265,6 +282,41 @@ def apply_rgb_add_curve(rgb8):
     d = dtab[i0] * (1.0 - fr) + dtab[i1] * fr
     out = np.clip(rgb8.astype(np.float32) + d[..., None], 0.0, 255.0)
     return out.round().astype(np.uint8)
+
+
+def apply_rgb_add_curve16(rgb16):
+    """16bit RGB 源提亮：与 8bit 版同曲线/同锚点，增量按 16bit 精度叠加（不降位）。
+
+    8bit 版的增量以「sRGB 码值」为单位；16bit 值 = 8bit 码值 ×257，所以增量同样 ×257，
+    加到 16bit 数值上，量化步长仍为 1/65535，不会经过 8bit 中间量。
+    """
+    global _RGB_ADD_CACHE, _LAST_ANCHOR
+    _lift_tables()
+    L = _lstar_of16(rgb16)
+    if LIFT_MODE == 'legacy':
+        if _RGB_ADD_CACHE is None:
+            _RGB_ADD_CACHE = _build_rgb_add_lut()
+        Lg, delta = _RGB_ADD_CACHE
+        d = np.interp(L, Lg, delta).astype(np.float32)
+        _LAST_ANCHOR = None
+        d16 = d * np.float32(257.0)
+        return np.clip(rgb16.astype(np.float32) + d16[..., None], 0.0, 65535.0).round().astype(np.uint16)
+
+    anchor = _lift_percentile(L)
+    _LAST_ANCHOR = anchor
+    if anchor >= LIFT_FLOOR:
+        return rgb16
+    Lp = _lift_map(_LG, anchor)
+    idx = np.clip(Lp * np.float32(100.0) + 0.5, 0, 10000).astype(np.int32)
+    dtab = (_LS[idx] - _LS).astype(np.float32)
+    q = np.clip(L, 0.0, 100.0) * np.float32(100.0)
+    i0 = q.astype(np.int32)
+    fr = q - i0
+    i1 = np.minimum(i0 + 1, 10000)
+    d = dtab[i0] * (1.0 - fr) + dtab[i1] * fr
+    d16 = d * np.float32(257.0)
+    out = np.clip(rgb16.astype(np.float32) + d16[..., None], 0.0, 65535.0)
+    return out.round().astype(np.uint16)
 
 
 _G = {}

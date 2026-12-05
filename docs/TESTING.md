@@ -27,7 +27,7 @@ k-boost-cmyk.exe --selftest
 | `lut_build_small` | 用 ICC 构建 32×16 小网格 lo+hi | npz 可加载、dtype uint16、维度正确（约 9 s） |
 | `convert_rgb` | 合成 RGB 图 → CMYK JPEG | 尺寸不变、mode=CMYK、带 ICC、ΔE < 5 |
 | `convert_cmyk_samefam` | CMYK 同族源 → E 方案 | 走 E 路线、报告不得标 hi、ΔE < 2 |
-| `convert_formats` | RGB TIF / 16bit 灰度 TIF / CMYK 无 ICC JPG | 输出均为 CMYK JPEG |
+| `convert_formats` | RGB TIF / 16bit 灰度 TIF / CMYK 无 ICC JPG | 8bit 源 → CMYK JPG；**16bit 源 → 16bit CMYK TIFF**（不降位） |
 | `convert_transparent_psd` | RGBA → CMYK+透明 PSD | 合成图 5 通道、layer_count=-1、图层通道 [-1,0,1,2,3]（与 Photoshop 同构） |
 | `gui_smoke` | 建窗口、参数控件、控件不越界（exe 下记录「GUI 代码已加载」） | 窗口 ≥1100×600、控件 ≥30、越界 0 |
 

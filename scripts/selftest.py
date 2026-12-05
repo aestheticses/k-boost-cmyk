@@ -245,7 +245,7 @@ def entry_smoke():
 
 @case
 def convert_formats():
-    """输入格式矩阵：RGB TIF / 16bit 灰度 TIF / CMYK 无 ICC JPG → 输出均为 CMYK JPEG。"""
+    """输入格式矩阵：RGB TIF / 16bit 灰度 TIF / CMYK 无 ICC JPG → 输出（16bit 源出 16bit）。"""
     if not _CTX.get('lut_dir'):
         raise _Skip('依赖 LUT 构建（已跳过）')
     import core
@@ -259,17 +259,24 @@ def convert_formats():
     Image.fromarray(np.asarray(base.convert('L')).astype(np.uint16) * 257).save(g16_path)
     cmyk_jpg = os.path.join(tmp, 'fmt_cmyk_noicc.jpg')
     base.convert('CMYK').save(cmyk_jpg, quality=95)
-    outs = []
-    for src in (rgb_tif, g16_path, cmyk_jpg):
+    # 8bit 源 → CMYK JPG；16bit 源 → 16bit CMYK TIFF（不降位）
+    for src in (rgb_tif, cmyk_jpg):
         r = core.process_file(src, tmp, prefix='fmt_', cfg=config.BoostConfig())
         assert r['ok'], (src, r)
         out = r['out']
-        assert os.path.isfile(out), out
         assert out.lower().endswith('.jpg'), (src, out)
-        im = Image.open(out)
-        assert im.mode == 'CMYK', (src, im.mode)
-        outs.append(os.path.basename(out))
-    return 'RGB TIF / 16bit 灰度 / CMYK 无 ICC → %d 个 CMYK JPG' % len(outs)
+        assert Image.open(out).mode == 'CMYK', (src, out)
+    r = core.process_file(g16_path, tmp, prefix='fmt_', cfg=config.BoostConfig())
+    assert r['ok'], r
+    out = r['out']
+    assert out.lower().endswith('.tif'), out
+    import tifffile
+    with tifffile.TiffFile(out) as tf:
+        page = tf.pages[0]
+        assert int(page.bitspersample) == 16, page.bitspersample
+        assert int(page.photometric) == 5, page.photometric      # separated = CMYK
+        assert int(page.samplesperpixel) == 4
+    return 'RGB TIF / CMYK 无 ICC → JPG；16bit 灰度 → 16bit CMYK TIFF'
 
 
 @case

@@ -192,9 +192,10 @@ def _atomic_write_bytes(path, data):
         raise
 
 
-def _cmyk_lab_full(cmyk8, icc_bytes):
+def _cmyk_lab_full(cmyk, icc_bytes, scale=255.0):
     """CMYK 全量 → Lab（A2B），用**源图自己的 ICC**；失败返回 None（回退 RGB 路径）。
 
+    cmyk: 0..255（8bit 源，默认）或 0..65535（16bit 源，scale=65535.0）的 CMYK。
     为什么快：现状 `CMYK→RGB(8bit)→Lab` 要走两次 lcms（14MP 实测 1.61s + 0.87s = 2.48s），
     直接 A2B 只要 0.89s，**每张省 1.6s（64%）**。精度上两条路差 0.28–0.31 ΔE（8bit RGB 量化）。
 
@@ -214,7 +215,7 @@ def _cmyk_lab_full(cmyk8, icc_bytes):
                     _atomic_write_bytes(p, icc_bytes)   # 唯一临时名 + 原子替换（并发安全）
                 kb = KBooster(lc, SRGB_PATH, p)   # dst 换成源 profile → t_dst2lab 就是「源CMYK→Lab」
                 kbc[sig] = kb
-        c = np.asarray(cmyk8, np.float32).reshape(-1, 4) * np.float32(1.0 / 255.0)
+        c = np.asarray(cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / float(scale))
         return kb._cmyk2lab(c)
     except Exception:
         return None
@@ -692,6 +693,166 @@ def _pil16_to_rgb8(im):
     return np.stack([a, a, a], -1)
 
 
+def _tiff_lzw_decode(src):
+    """TIFF LZW 解码（MSB-first，9-12 位，early change=1）。
+
+    不依赖 imagecodecs：发布 exe 不带 imagecodecs（46MB），LZW 压缩的 16bit TIFF
+    （Photoshop 常用保存格式）必须能自解，否则会静默回退 Pillow 降位 8bit。
+    实测与 imagecodecs 解码结果逐字节一致。
+    """
+    out = bytearray()
+    dic = [bytes([i]) for i in range(256)] + [b'', b'']
+    bitpos = 0
+    nbits = 9
+    n = len(src)
+    prev = None
+    while bitpos + nbits <= n * 8:
+        bp = bitpos >> 3
+        sh = bitpos & 7
+        chunk = src[bp:bp + 3]
+        if len(chunk) < 3:
+            chunk = chunk + b'\x00' * (3 - len(chunk))
+        code = (((chunk[0] << 16) | (chunk[1] << 8) | chunk[2]) >> (24 - sh - nbits)) & ((1 << nbits) - 1)
+        bitpos += nbits
+        if code == 256:                       # ClearCode
+            dic = dic[:258]
+            nbits = 9
+            prev = None
+            continue
+        if code == 257:                       # EOI
+            break
+        if prev is None:
+            if code >= len(dic):
+                raise ValueError('bad TIFF LZW code %d' % code)
+            entry = dic[code]
+        else:
+            if code < len(dic):
+                entry = dic[code]
+            elif code == len(dic):
+                entry = prev + prev[:1]
+            else:
+                raise ValueError('bad TIFF LZW code %d (dict %d)' % (code, len(dic)))
+            dic.append(prev + entry[:1])
+            if len(dic) == 511:
+                nbits = 10
+            elif len(dic) == 1023:
+                nbits = 11
+            elif len(dic) == 2047:
+                nbits = 12
+        out += entry
+        prev = entry
+    return bytes(out)
+
+
+def _tiff_packbits_decode(src):
+    """TIFF PackBits 解码。"""
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        h = src[i]
+        i += 1
+        if h < 128:
+            cnt = h + 1
+            out += src[i:i + cnt]
+            i += cnt
+        elif h > 128:
+            cnt = 257 - h
+            out += bytes([src[i]]) * cnt
+            i += 1
+        # h == 128: noop
+    return bytes(out)
+
+
+def _tiff_raw16(page, path, byteorder='<'):
+    """读 16bit TIFF 原始像素（不依赖 imagecodecs）。
+
+    支持无压缩 / LZW / Deflate / PackBits 的 strip 布局（contig、非 tile，PS/相机常见）；
+    其余情况回落 tifffile 的 page.asarray()（可能因缺 imagecodecs 失败 → 上层降位）。
+    """
+    comp = int(page.compression)
+    if comp == 1:
+        return page.asarray()
+    if int(page.planarconfig) != 1 or bool(page.is_tiled):
+        return page.asarray()
+    try:
+        H, W = int(page.imagelength), int(page.imagewidth)
+        nch = int(page.samplesperpixel)
+        data = open(path, 'rb').read()
+        offs = [int(x) for x in page.dataoffsets]
+        cnts = [int(x) for x in page.databytecounts]
+        parts = []
+        for o, c in zip(offs, cnts):
+            seg = data[o:o + c]
+            if comp == 5:
+                parts.append(_tiff_lzw_decode(seg))
+            elif comp in (8, 32946):
+                import zlib
+                parts.append(zlib.decompress(seg))
+            elif comp == 32773:
+                parts.append(_tiff_packbits_decode(seg))
+            else:
+                return page.asarray()
+        raw = b''.join(parts)
+        dt = np.dtype('>u2' if byteorder == '>' else '<u2')
+        arr = np.frombuffer(raw, dtype=dt)
+        if arr.size != H * W * nch:
+            return page.asarray()
+        return arr.reshape(H, W, nch).astype(np.uint16)
+    except Exception:
+        return page.asarray()
+
+
+def _load_ti16(path, warns):
+    """16bit TIFF → load_image 的 9 元组（rgb/alpha 为 uint16 = 16bit 标志）。
+
+    Pillow 读 16bit TIFF 会降成 8bit 且无法恢复，所以这里用 tifffile 读原始数据。
+    返回 None 表示「不是 16bit 或读不了」→ 调用方回落 Pillow 8bit 路径。
+    """
+    try:
+        import tifffile
+        with tifffile.TiffFile(path) as tf:
+            page = tf.pages[0]
+            if int(page.bitspersample) != 16:
+                return None
+            arr = _tiff_raw16(page, path, getattr(tf, 'byteorder', '<'))
+            photo = int(page.photometric)
+            icc = None
+            try:
+                tag = page.tags.get(34675)   # ICC profile
+                if tag is not None:
+                    icc = bytes(tag.value)
+            except Exception:
+                pass
+        nch = arr.shape[2] if arr.ndim == 3 else 1
+        if photo == 5 and nch == 4:                 # separated = CMYK16
+            c16 = np.ascontiguousarray(arr[..., :4], np.uint16)
+            lab_full = _cmyk_lab_full(c16, icc, scale=65535.0)             # 分色主路径：16bit Lab
+            rgb_stub = np.empty(c16.shape[:2] + (3,), np.uint16)            # 16bit 标志占位
+            warns.append('16bit CMYK 源：16bit Lab 分色（不降位）、不加噪')
+            return (rgb_stub, np.full(c16.shape[:2], 65535, np.uint16), icc, warns,
+                    True, None, np.ascontiguousarray(c16.reshape(-1, 4)), icc, lab_full)
+        if nch == 3:                                # RGB16
+            rgb16 = np.ascontiguousarray(arr[..., :3], np.uint16)
+            warns.append('16bit RGB 源：16bit 分色（不降位）、不加噪')
+            return (rgb16, np.full(rgb16.shape[:2], 65535, np.uint16), icc, warns,
+                    False, None, None, None, None)
+        if nch == 4:                                # RGBA16（RGB+alpha）
+            rgb16 = np.ascontiguousarray(arr[..., :3], np.uint16)
+            a16 = np.ascontiguousarray(arr[..., 3], np.uint16)
+            warns.append('16bit RGB 源（含 alpha）：16bit 分色（不降位）、不加噪')
+            return (rgb16, a16, icc, warns, False, None, None, None, None)
+        if nch == 1:                                # 灰度16
+            g = np.ascontiguousarray(arr if arr.ndim == 2 else arr[..., 0], np.uint16)
+            rgb16 = np.stack([g, g, g], -1)
+            warns.append('16bit 灰度源：16bit 分色（不降位）、不加噪')
+            return (rgb16, np.full(g.shape, 65535, np.uint16), icc, warns,
+                    False, None, None, None, None)
+    except Exception:
+        return None
+    return None
+
+
 def load_image(path, use_ps=False):
     """返回 (rgb uint8 HxWx3, alpha uint8 HxW, icc_bytes, warnings list, is_cmyk, src_lab_samp, src_cmyk)。
 
@@ -704,6 +865,13 @@ def load_image(path, use_ps=False):
     """
     warns = []
     ext = os.path.splitext(path)[1].lower()
+    # 16bit TIFF：Pillow 会把 16bit 降成 8bit（信息不可恢复）→ 用 tifffile 读原始数据。
+    # 16bit 源用 uint16 的 rgb/alpha 表示（下游以 rgb.dtype==uint16 为 16bit 标志）：
+    # 分色走 16bit Lab，不降位、不加噪、不做 8bit 台阶软化。
+    if ext in ('.tif', '.tiff'):
+        got = _load_ti16(path, warns)
+        if got is not None:
+            return got
     if ext == '.psd':
         # 1) 内置读取器：直读 PSD 自带的合成图（= PS 保存时的 flatten 结果），完全不启动 PS
         try:
@@ -791,11 +959,18 @@ def load_image(path, use_ps=False):
         return (rgb, np.full(rgb.shape[:2], 255, np.uint8), None, warns, True,
                 _sample_cmyk_lab(cmyk8, icc), cmyk_flat, icc, lab_full)
     if im.mode in _PIL_16BIT_MODES:
-        # 16bit 灰度：Pillow convert('RGB') 会裁剪成白，必须自己归一化（B9）
-        rgb = _pil16_to_rgb8(im)
-        warns.append('16bit 灰度源：按 /257 归一化到 8bit')
-        return (rgb, np.full(rgb.shape[:2], 255, np.uint8), icc, warns, False,
-                _sample_rgb_lab(rgb), None, None, None)
+        # 16bit 灰度（Pillow 的 I;16 等，如 16bit 灰度 PNG）：保持 16bit 输出，不降位。
+        arr = np.asarray(im)
+        if arr.dtype == np.uint16:
+            g16 = arr
+        else:
+            g16 = np.clip(arr.astype(np.float64), 0.0, 65535.0).round().astype(np.uint16)
+        if g16.ndim != 2:
+            g16 = g16[..., 0]
+        rgb16 = np.stack([g16, g16, g16], -1)
+        warns.append('16bit 灰度源：16bit 分色（不降位）')
+        return (rgb16, np.full(g16.shape, 65535, np.uint16), icc, warns, False,
+                None, None, None, None)
     if im.mode in ('RGBA', 'LA', 'P', 'PA') or 'transparency' in im.info:
         rgba = im.convert('RGBA')
         arr = np.array(rgba)
@@ -806,7 +981,9 @@ def load_image(path, use_ps=False):
 
 
 def has_transparency(alpha):
-    return int((alpha < 250).sum()) > 0
+    a = np.asarray(alpha)
+    thr = 250 if a.dtype == np.uint8 else 250 * 257   # 16bit alpha 按比例阈值
+    return int((a < thr).sum()) > 0
 
 
 def _pure_k_crit(c, k_hi=0.93, floor=0.06):
@@ -824,17 +1001,18 @@ def _pure_k_crit(c, k_hi=0.93, floor=0.06):
     return k_room * np.sqrt(cmy[:, 0] * cmy[:, 1] * cmy[:, 2])
 
 
-def _pure_k_blend(out, src_cmyk, protect_v=None, pk_band=None):
+def _pure_k_blend(out, src_cmyk, protect_v=None, pk_band=None, scale=255.0):
     """纯 K / 单色保护：v < PROTECT_V 完全保留原 CMYK，PROTECT_V~+PK_BAND 之间 smoothstep 过渡。
 
     v 很小 = 纯 K 线稿 / 单色高饱和 / K 已足 → 原样保留（ΔE=0、TAC 不变）
     v 较大 = 复合色 → 走 LUT 增黑降 TAC
     protect_v / pk_band: 不传则用模块级 PROTECT_V / PK_BAND（旧行为）。
+    scale: 源 CMYK 的满量程（8bit=255，16bit=65535）。
     v1.3.1：删掉未使用的 H/W 参数。
     """
     _pv = PROTECT_V if protect_v is None else float(protect_v)
     _pb = PK_BAND if pk_band is None else float(pk_band)
-    c = np.asarray(src_cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / 255.0)
+    c = np.asarray(src_cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / float(scale))
     v = _pure_k_crit(c)
     t = np.clip((v - _pv) * (1.0 / max(_pb, 1e-9)), 0.0, 1.0)
     w = 1.0 - (t * t * (3.0 - 2.0 * t))          # v 小 → w=1（保护）
@@ -842,7 +1020,7 @@ def _pure_k_blend(out, src_cmyk, protect_v=None, pk_band=None):
     return out * (1.0 - w) + c * w
 
 
-def _k_no_regress(out, src_cmyk, band=None):
+def _k_no_regress(out, src_cmyk, band=None, scale=255.0):
     """E 方案：LUT 提议的 K 低于原图 → 逐像素保留原分色（「K 不倒退」）。
 
     返回校正后的 out（v1.3.1：不再返回保护权重 w —— ΔE 保险丝已移到全部保护之后，
@@ -860,9 +1038,10 @@ def _k_no_regress(out, src_cmyk, band=None):
       · reg = 0（LUT 提K或持平）→ w=0，直接用 LUT 结果
       · reg ≥ band（LUT 明显砍K）→ w=1，完全保留原像素
       · 中间 smoothstep 过渡，避免边界硬边
+    scale: 源 CMYK 的满量程（8bit=255，16bit=65535）。
     """
     band = E_K_REGRESS_BAND if band is None else float(band)
-    c = np.asarray(src_cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / 255.0)
+    c = np.asarray(src_cmyk, np.float32).reshape(-1, 4) * np.float32(1.0 / float(scale))
     reg = np.maximum(c[:, 3] - out[:, 3], 0.0)
     t = np.clip(reg * np.float32(1.0 / band), 0.0, 1.0)
     w = (t * t * (3.0 - 2.0 * t)).astype(np.float32)[:, None]
@@ -934,13 +1113,18 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
             info_out['source_lab_failed'] = True
     # ---- Lab 获取：只有 E 方案不加噪点，其余全部分支都在 16bit 域加噪 ----
     _soft_on = (cfg.step_soften_enable if cfg is not None else STEP_SOFTEN_ENABLE)
+    # 16bit 源：RGB16（rgb 为 uint16）或 CMYK16（src_cmyk 为 uint16）。
+    # 16bit 源不降位、不加噪点、不做 8bit 台阶软化（原生 16bit 没有台阶问题）。
+    _is16 = (np.asarray(rgb).dtype == np.uint16) or (
+        src_cmyk is not None and np.asarray(src_cmyk).dtype == np.uint16)
+    _src_scale = 65535.0 if (src_cmyk is not None and np.asarray(src_cmyk).dtype == np.uint16) else 255.0
     if use_e:
         # E 方案（同族 CMYK）：直接用源 profile 的 A2B，不加噪点、不走 RGB 往返
         lab0 = np.asarray(src_lab_full, np.float32).reshape(H * W, 3)
     elif full_ok:
         # CMYK 源·异族/无ICC：源 profile 的 A2B 精确 Lab + Lab 域微扰（不走 RGB 往返）
         lab0 = np.asarray(src_lab_full, np.float32).reshape(H * W, 3).copy()
-        if _noise_lab > 0:
+        if _noise_lab > 0 and not _is16:
             _rng = np.random.default_rng(0)
             lab0 += _rng.uniform(-_noise_lab, _noise_lab, lab0.shape).astype(np.float32)
     else:
@@ -949,13 +1133,18 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
         # v1.3.1：旧实现先算一次 lab0，软化后又重算一次；第一次结果只有「采样缺失」兜底
         # 分支会用到，而 RGB 源必有采样 → 那次 A2B 恒被丢弃（实测 12.8MP 白花 1.5s）。
         # is_cmyk=True 时不做曲线提亮（文档承诺；旧实现回退路径会误加提亮）。
-        _rgb_in = bf.apply_rgb_add_curve(rgb) if (_rgb_lighten and not is_cmyk) else rgb
-        if _soft_on and (src_cmyk is None):
-            try:
-                _rgb_in = _step_soften(_rgb_in)
-            except Exception:
-                pass
-        lab0 = kb.rgb8_to_lab(_rgb_in, noise=_noise_lv, seed=0)
+        if _is16:
+            _rgb_in = bf.apply_rgb_add_curve16(rgb) if (_rgb_lighten and not is_cmyk) else rgb
+            # 原生 16bit：不做台阶软化、不加噪点，直接 16bit Lab
+            lab0 = kb.rgb16_to_lab(_rgb_in)
+        else:
+            _rgb_in = bf.apply_rgb_add_curve(rgb) if (_rgb_lighten and not is_cmyk) else rgb
+            if _soft_on and (src_cmyk is None):
+                try:
+                    _rgb_in = _step_soften(_rgb_in)
+                except Exception:
+                    pass
+            lab0 = kb.rgb8_to_lab(_rgb_in, noise=_noise_lv, seed=0)
     # 采样索引（~30 万点）
     step = max(1, int(np.sqrt((H * W) / 300000.0)))
     ys = np.arange(0, H, step)
@@ -988,13 +1177,13 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
     # K 不倒退（E 方案）：LUT 相对原图把 K 砍了就保留原像素
     if use_e:
         try:
-            out = _k_no_regress(out, src_cmyk)
+            out = _k_no_regress(out, src_cmyk, scale=_src_scale)
         except Exception:
             use_e = False
     # 纯 K 软保护（方案 2，只对 CMYK 源；RGB 源没有「原 K」，src_cmyk 为 None）
     if src_cmyk is not None and PURE_K_PROTECT:
         try:
-            out = _pure_k_blend(out, src_cmyk, protect_v=_protect_v, pk_band=_pk_band)
+            out = _pure_k_blend(out, src_cmyk, protect_v=_protect_v, pk_band=_pk_band, scale=_src_scale)
         except Exception:
             pass
     # ΔE 保险丝：放在**全部保护之后**，一次全图回读覆盖 LUT + K不倒退 + 纯K 的全部改动。
@@ -1146,6 +1335,38 @@ def save_psd(cmyk01, alpha, H, W, path, dpi=300, icc=None, dither=True):
     _save_psd_via_ps(cmyk01, alpha, H, W, path)
 
 
+def save_tif16(cmyk01, H, W, path, dpi=300, icc=None):
+    """写 16bit CMYK TIFF（tifffile；不降位，无透明图的 16bit 输出）。
+
+    photometric=separated = CMYK；样本 16bit；ICC 写 tag 34675；DPI 写 resolution 标签。
+    无压缩（16bit 印刷交付常见体积，换取不依赖 imagecodecs 的读写路径）。
+    """
+    import tifffile
+    a = np.asarray(cmyk01, np.float32).reshape(H, W, 4)
+    arr = np.clip(a * np.float32(65535.0), 0.0, 65535.0).round().astype(np.uint16)
+    extratags = []
+    if icc:
+        extratags.append((34675, 'B', int(len(icc)), icc, False))
+    kw = dict(photometric='separated', planarconfig='contig', compression=None)
+    if dpi and float(dpi) > 1:
+        kw['resolution'] = (float(dpi), float(dpi))
+        kw['resolutionunit'] = 'INCH'
+    if extratags:
+        kw['extratags'] = extratags
+    tifffile.imwrite(path, arr, **kw)
+
+
+def save_psd16(cmyk01, alpha, H, W, path, dpi=300, icc=None):
+    """写 16bit CMYK+透明 PSD（内置 psdwrite，16bit 不降位）。"""
+    import psdwrite
+    a = np.asarray(cmyk01, np.float32).reshape(H, W, 4)
+    cmyk16 = np.clip(a * np.float32(65535.0), 0.0, 65535.0).round().astype(np.uint16)
+    a16 = np.asarray(alpha)
+    if a16.dtype != np.uint16:
+        a16 = (np.clip(a16.astype(np.float32), 0.0, 255.0) * np.float32(257.0)).round().astype(np.uint16)
+    psdwrite.write_psd16(path, cmyk16, a16.reshape(H, W), icc or jicc(), dpi=dpi)
+
+
 def _src_dpi(src, default=300.0):
     """读源图 DPI（PSD 解析 resource 1005，其余用 PIL）；读不到按 300。"""
     try:
@@ -1209,7 +1430,15 @@ def process_file(src, outdir, prefix='', progress=None, use_ps=False, out_stem=N
             warns.append('警告：ΔE 保险丝回读异常，本图未做全图熔断')
     pre = prefix_hi if (use_hi and prefix_hi is not None) else prefix
     os.makedirs(outdir, exist_ok=True)
-    if trans:
+    _is16 = np.asarray(rgb).dtype == np.uint16      # 16bit 源：输出 16bit（不降位）
+    if _is16:
+        if trans:
+            out = os.path.join(outdir, pre + stem + '.psd')
+            save_psd16(cmyk, alpha, H, W, out, dpi=_src_dpi(src), icc=out_icc)
+        else:
+            out = os.path.join(outdir, pre + stem + '.tif')
+            save_tif16(cmyk, H, W, out, dpi=_src_dpi(src), icc=out_icc)
+    elif trans:
         out = os.path.join(outdir, pre + stem + '.psd')
         save_psd(cmyk, alpha, H, W, out, dpi=_src_dpi(src), icc=out_icc, dither=dither)
     else:
