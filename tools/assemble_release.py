@@ -122,6 +122,12 @@ def assemble(src, rel_root, version=VERSION, copy_exe=True, make_zip=True,
         _copy(p, os.path.join(pkg, f))
         n += 1
         print('  +', f)
+        if f == 'SKILL.md':
+            # DSH 插件市场 bundle 内的技能副本，保持与根 SKILL.md 一致
+            bundle_skill = os.path.join(pkg, 'dsh-bundle', 'skills', 'k-boost-cmyk', 'SKILL.md')
+            if os.path.isdir(os.path.dirname(bundle_skill)):
+                _copy(p, bundle_skill)
+                print('  + dsh-bundle/skills/k-boost-cmyk/SKILL.md（副本同步）')
 
     print('\n[2/4] scripts/')
     script_n = 0
