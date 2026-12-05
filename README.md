@@ -67,6 +67,12 @@ Nine-panel comparison: the top row is the rendered result (both CMYK images conv
 
 ![标准转换 vs 本工具转换（九图对比）](docs/images/plates-compare.png)
 
+**中性灰在四种处理下的 K 值**：lo 路线几乎贴着最大黑走，hi 路线亮部克制、暗部加黑，ICC 默认分色亮部完全不用黑版（5% 一格刻度、20% 标签）。
+
+**K value of a neutral gray under four treatments**: the lo path tracks max GCR closely; hi stays low in highlights and catches up in shadows; the default ICC separation uses no black at all in highlights (5% ticks, 20% labels).
+
+![中性灰 → K 值 ｜ Neutral Gray → K Value](docs/images/gray-k-chart.png)
+
 ![GUI](docs/images/gui.png)
 
 <br>
