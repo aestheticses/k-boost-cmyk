@@ -181,12 +181,24 @@ def _res_dpi(dpi):
     return struct.pack('>IHHIHH', v, 1, 1, v, 1, 1)
 
 
-def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
-    """构建 PSD 字节流。cmyk8: (H,W,4) uint8；alpha8: (H,W) uint8（255=不透明）。"""
-    cmyk8 = np.ascontiguousarray(cmyk8, np.uint8)
-    alpha8 = np.ascontiguousarray(alpha8, np.uint8)
-    H, W = alpha8.shape
-    assert cmyk8.shape == (H, W, 4), (cmyk8.shape, (H, W, 4))
+def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300, depth=8):
+    """构建 PSD 字节流。
+
+    depth=8:  cmyk8 (H,W,4) uint8、alpha8 (H,W) uint8（255=不透明）；
+    depth=16: cmyk8/alpha8 为 uint16（65535=不透明）。PSD 规范 16bit 不支持 RLE，
+              自动用 raw（compression=0）并且样本按 big-endian 存储。
+    """
+    if depth == 16:
+        cmyk = np.ascontiguousarray(cmyk8, np.uint16)
+        alpha = np.ascontiguousarray(alpha8, np.uint16)
+        full = 65535
+        compress = 0                      # 16bit PSD 只能 raw（或 ZIP，这里用 raw）
+    else:
+        cmyk = np.ascontiguousarray(cmyk8, np.uint8)
+        alpha = np.ascontiguousarray(alpha8, np.uint8)
+        full = 255
+    H, W = alpha.shape
+    assert cmyk.shape == (H, W, 4), (cmyk.shape, (H, W, 4))
 
     # 与 Photoshop 保存的文档同构：有透明 → 合成图（Image Data 段）为 5 通道
     # （C,M,Y,K + alpha）；无透明 → 4 通道（PS 对不透明文档同样不存 alpha 通道）。
@@ -194,27 +206,32 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
     # 修 v1.3.0 及之前：写成 [-1,0,1,2,3] 会把合成图的 A 当 C、C 当 M……下游（InDesign /
     # psd-tools / 系统预览）读合成图时颜色全错（实测纯黑读成纯白）。Photoshop 按通道 ID
     # 解析图层，所以错序在 PS 里看不出来，问题一直隐身。
-    has_alpha = bool(np.any(alpha8 < 255))
-    n_layer = 5 if has_alpha else 4   # 图层通道数（颜色 4 + alpha 可选）
+    has_alpha = bool(np.any(alpha < full))
     n_syn = 5 if has_alpha else 4     # 合成图通道数（与 PS 一致）
-    # 关键：PSD 里 CMYK 通道是**反相存储**的（255 = 0% 墨量）。
+    # 关键：PSD 里 CMYK 通道是**反相存储**的（满值 = 0% 墨量）。
     # 不反相 → PS 打开后颜色正好相反（白变黑、青变红）。alpha 不反相。
-    inv = 255 - cmyk8
+    inv = full - cmyk
     # 合成图（Image Data 段）通道顺序 = C,M,Y,K(,alpha)
     planes_syn = [inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
     if has_alpha:
-        planes_syn.append(alpha8)
+        planes_syn.append(alpha)
     # 图层通道顺序与 Photoshop 一致：有透明时 alpha(-1) 排第一，其余 0,1,2,3
     if has_alpha:
         chan_ids = [-1, 0, 1, 2, 3]
-        planes_layer = [alpha8, inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
+        planes_layer = [alpha, inv[..., 0], inv[..., 1], inv[..., 2], inv[..., 3]]
     else:
         chan_ids = [0, 1, 2, 3]
         planes_layer = planes_syn
     n_layer = len(chan_ids)
 
     # 图层通道：每平面「表+数据」；合成图：全部行计数先排、再全部数据
-    if compress == 0:
+    if depth == 16:
+        # 16bit：raw，样本 big-endian
+        def _be(p):
+            return np.ascontiguousarray(p, dtype='>u2').tobytes()
+        blocks = [struct.pack('>H', 0) + _be(p) for p in planes_layer]
+        img = struct.pack('>H', 0) + b''.join(_be(p) for p in planes_syn)
+    elif compress == 0:
         blocks = [struct.pack('>H', 0) + np.ascontiguousarray(p, np.uint8).tobytes()
                   for p in planes_layer]
         img = struct.pack('>H', 0) + b''.join(
@@ -259,7 +276,7 @@ def build_psd(cmyk8, alpha8, icc_bytes=None, name='CMYK', compress=1, dpi=300):
 
     # 头
     hdr = PSD_SIG + struct.pack('>H', 1) + b'\x00' * 6
-    hdr += struct.pack('>HIIHH', n_syn, H, W, 8, MODE_CMYK)
+    hdr += struct.pack('>HIIHH', n_syn, H, W, depth, MODE_CMYK)
     color_mode = struct.pack('>I', 0)
 
     res = b''
@@ -285,6 +302,15 @@ def write_psd(path, cmyk01, alpha01, icc_bytes=None, name='CMYK', compress=1, dp
     alpha8 = (alpha01 if alpha01.dtype == np.uint8
               else (np.clip(alpha01, 0, 1) * 255.0).round().astype(np.uint8))
     data = build_psd(cmyk8, alpha8, icc_bytes, name, compress, dpi)
+    with open(path, 'wb') as f:
+        f.write(data)
+
+
+def write_psd16(path, cmyk16, alpha16, icc_bytes=None, name='CMYK', dpi=300):
+    """16bit CMYK+alpha PSD（uint16 输入，raw 压缩，PSD 16bit 同构；不降位）。"""
+    cmyk16 = np.ascontiguousarray(cmyk16, np.uint16)
+    alpha16 = np.ascontiguousarray(alpha16, np.uint16)
+    data = build_psd(cmyk16, alpha16, icc_bytes, name, 0, dpi, depth=16)
     with open(path, 'wb') as f:
         f.write(data)
     return len(data)
