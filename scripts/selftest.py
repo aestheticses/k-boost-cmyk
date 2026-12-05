@@ -226,10 +226,26 @@ def convert_transparent_psd():
     r = core.process_file(src, tmp, prefix='st3_', cfg=config.BoostConfig())
     assert r['ok'], r
     assert r['out'].lower().endswith('.psd'), r['out']
-    px, mode, depth, icc, ch = psdread.read_composite(r['out'])
+    # 与 Photoshop 同构：透明 PSD 的合成图应为 CMYK+alpha 5 通道
+    px, mode, depth, icc, ch = psdread.read_composite(r['out'], flatten_white=False)
     assert px.shape[0] == 64 and px.shape[1] == 96, px.shape
     assert mode == 4 and depth == 8, (mode, depth)
-    return 'PSD 回读 %s ch=%d' % (px.shape, ch)
+    assert ch == 5, ('透明 PSD 合成图应为 5 通道（CMYK+alpha，与 PS 一致）', ch)
+    # 结构断言：layer count 为负（第一个 alpha 是合成透明），图层通道 -1 在前
+    # —— 写正数会让 PS 把合成图 alpha 当成独立文档 Alpha 通道显示（v1.3.4 修复）
+    import struct as _struct
+    _raw = open(r['out'], 'rb').read()
+    _pos = 26
+    _pos += 4 + _struct.unpack('>I', _raw[_pos:_pos+4])[0]      # color mode data
+    _pos += 4 + _struct.unpack('>I', _raw[_pos:_pos+4])[0]      # image resources
+    _pos += 4 + 4                                                # layer&mask len + layer info len
+    _lc = _struct.unpack('>h', _raw[_pos:_pos+2])[0]; _pos += 2
+    _pos += 16
+    _nch = _struct.unpack('>H', _raw[_pos:_pos+2])[0]; _pos += 2
+    _ids = [_struct.unpack('>h', _raw[_pos+6*i:_pos+6*i+2])[0] for i in range(_nch)]
+    assert _lc == -1, ('透明 PSD layer count 应为 -1（PS 保存时同构）', _lc)
+    assert _ids == [-1, 0, 1, 2, 3], ('图层通道顺序应为 [-1,0,1,2,3]（PS 同构）', _ids)
+    return 'PSD 回读 %s ch=%d layer_count=%d ids=%s' % (px.shape, ch, _lc, _ids)
 
 
 # ---------------- GUI 冒烟 ----------------

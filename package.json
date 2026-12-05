@@ -1,0 +1,36 @@
+{
+  "name": "k-boost-cmyk-skill",
+  "version": "1.0.0",
+  "description": "DSH skill bundle: 增强黑版 / 提黑保色转 CMYK（GCR，单色黑为主 + 少量 CMY 修正）——RGB/CMYK → Japan Color 2001 Coated 印刷分色",
+  "type": "module",
+  "main": "./dsh-bundle/index.js",
+  "exports": {
+    ".": "./dsh-bundle/index.js"
+  },
+  "files": [
+    "dsh-bundle"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./dsh-bundle/cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.0-rc.2"
+  },
+  "keywords": [
+    "dsh-skill",
+    "cmyk",
+    "rgb-to-cmyk",
+    "gcr",
+    "black-plate",
+    "japan-color",
+    "prepress",
+    "color-conversion"
+  ],
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aestheticses/k-boost-cmyk.git"
+  }
+}

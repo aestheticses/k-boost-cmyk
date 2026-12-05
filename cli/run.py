@@ -104,9 +104,7 @@ def _param_help(meta, key):
     """
     help_txt = '%s / %s' % (meta.get('zh', key), meta.get('en', ''))
     status = config.param_status(meta)
-    if status == config.STATUS_BUILDTIME_UNWIRED:
-        help_txt += '（构建期参数·当前未接线，改它不会改变 LUT/转换）'
-    elif status == config.STATUS_BUILDTIME_DIALOG:
+    if status == config.STATUS_BUILDTIME_DIALOG:
         help_txt += '（构建期参数·仅在构建 LUT 时生效：GUI 对话框或 build_lut.py --tac/--kmax）'
     return ('%s（默认 %s）' % (help_txt, _default_text(meta))).replace('%', '%%')
 
