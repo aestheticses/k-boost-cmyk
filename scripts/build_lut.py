@@ -194,13 +194,18 @@ def build(icc_path, out_dir, which='both', verbose=True, tac=None, kmax=None, cf
         print('      完成 %.1f 分钟 → %s' % (times['hi_s'] / 60.0, hi_path), flush=True)
 
     total = round(time.time() - t_all, 1)
+    # v1.3.7：ICC / cmax 路径只写**可移植形式**（相对仓库根或仅文件名）。
+    #   旧版写绝对路径 → 发布包里带构建机用户名、换机器后 meta 里的路径全失效。
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     meta = {
         'tool': 'k-boost-cmyk build_lut.py',
         'icc': {
-            'path': info['path'], 'desc': info['desc'], 'md5': info['md5'],
+            'name': os.path.basename(info['path']),
+            'path': icc_tools.portable_path(info['path'], [repo_root, out, os.getcwd()]),
+            'desc': info['desc'], 'md5': info['md5'],
             'size': info['size'], 'color_space': info['color_space'],
         },
-        'cmax_source': src,
+        'cmax_source': icc_tools.portable_path(src, [repo_root, out]) if src and src != '?' else src,
         'ink_limits': {
             'tac_pct': tac, 'k_max_pct': kmax, 'tac_base_pct': tac_base,
             'recommended': {'tac_pct': rec_tac, 'k_max_pct': rec_kmax, 'reason': rec_reason},

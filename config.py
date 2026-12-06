@@ -439,17 +439,20 @@ PARAM_META: dict[str, dict[str, Any]] = {
         ),
     },
     "smooth_hi_cmy": {
-        "group": "advanced", "type": "list", "default": [3, 2.2],
-        "range": [[2, 5], [0.7, 3.5]],
+        "group": "advanced", "type": "list", "default": [2, 1.5],
+        "range": [[1, 5], [0.7, 3.5]],
         "gui": {"widget": "slider2", "step": [1, 0.1], "fmt": ["r{:.0f}", "σ{:.1f}"]},
         "zh": "hi 的 CMY 平滑核", "en": "hi: CMY smoothing kernel",
-        "physics_zh": "[半径, σ]。半径 3 = 7³ 格，σ2.2。半径 >5 ΔE 恶化。",
-        "physics_en": "[radius, σ]. radius 3 = 7³ lattice, σ2.2. radius >5 degrades ΔE.",
+        "physics_zh": ("[半径, σ]。半径 2 = 5³ 格，σ1.5（v1.3.6 收窄：CMY 平滑挪到流程末尾后\n"
+                       "拿小核换回节点精度）。半径 >5 ΔE 恶化。"),
+        "physics_en": ("[radius, σ]. radius 2 = 5³ lattice, σ1.5 (narrowed in v1.3.6: CMY smoothing\n"
+                       "moved to the end of the pipeline, small kernel buys back node accuracy).\n"
+                       "radius >5 degrades ΔE."),
     },
 
     # ---- v5.11 hi 中性灰补 K（只影响 hi LUT）----
     "neutral_k_mix": {
-        "group": "hidden", "type": "float", "default": 0.80,
+        "group": "hidden", "type": "float", "default": 1.00,
         "range": [0.0, 1.0],
         "gui": {"widget": "slider", "step": 0.01, "fmt": "{:.0%}"},
         "zh": "hi 中性灰掺入 lo 黑版的比例", "en": "hi: neutral grey K mix from lo",
@@ -739,8 +742,8 @@ class BoostConfig:
     smooth_lo_k: list = field(default_factory=lambda: [2, 2.4])
     smooth_lo_cmy: list = field(default_factory=lambda: [1, 1.0])
     smooth_hi_k: list = field(default_factory=lambda: [6, 3.6])
-    smooth_hi_cmy: list = field(default_factory=lambda: [3, 2.2])
-    neutral_k_mix: float = 0.80
+    smooth_hi_cmy: list = field(default_factory=lambda: [2, 1.5])
+    neutral_k_mix: float = 1.00
     neutral_r_max: float = 0.22
     neutral_l_lo: float = 20.0
     neutral_l_hi: float = 70.0

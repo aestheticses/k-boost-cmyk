@@ -29,6 +29,14 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
 
+APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else ROOT)
+
+
+def _icc_roots():
+    """解析 LUT meta 里 ICC 路径时的搜索根（exe 目录、仓库根、luts/、cwd）。"""
+    return [APP_DIR, os.path.dirname(APP_DIR), LUT_ROOT, ROOT, os.getcwd()]
+
+
 def _lut_root():
     """LUT 存放目录。
 
@@ -54,7 +62,7 @@ except Exception:
     TkinterDnD = tk.Tk
     DND_FILES = None
 
-APP_VERSION = '1.3.6'
+APP_VERSION = '1.3.7'
 LUT_ROOT = _lut_root()
 
 cfg = config.BoostConfig()
@@ -286,14 +294,15 @@ class App:
                     import json
                     with open(os.path.join(LUT_ROOT, cands[0], 'meta.json'), encoding='utf-8') as fh:
                         m = json.load(fh)
-                    icc = m.get('icc', {}).get('path')
+                    import icc_tools
+                    icc = icc_tools.resolve_icc(m.get('icc'), _icc_roots())
                     self.lut_dir, meta = os.path.join(LUT_ROOT, cands[0]), m
-                    if icc and os.path.isfile(icc):
+                    if icc:
                         self.icc_path = icc
                         self.icc_entry.delete(0, 'end')
                         self.icc_entry.insert(0, icc)
                     else:
-                        self.lut_dir = None   # ICC 已不在，仍需用户重新指定
+                        self.lut_dir = None   # ICC 确实找不到，仍需用户重新指定
                 except Exception:
                     self.lut_dir = None
         if self.icc_path:

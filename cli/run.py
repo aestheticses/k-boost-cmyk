@@ -228,10 +228,13 @@ def main(argv=None):
         meta = _lut_meta(lut_dir)
     # 发布版不内置 ICC：只给 --lut-dir 时，从 LUT 的 meta.json 里找回目标 ICC
     if lut_dir and not icc:
-        icc = (meta.get('icc') or {}).get('path')
-        if icc and not os.path.isfile(icc):
-            print('[警告] LUT 记录的目标 ICC 已不在：%s' % icc, file=sys.stderr)
-            icc = None
+        import icc_tools
+        icc = icc_tools.resolve_icc(meta.get('icc'),
+                                    [ROOT, lut_dir, os.path.dirname(lut_dir),
+                                     os.path.dirname(ROOT), os.getcwd()])
+        if icc is None:
+            print('[警告] LUT 记录的目标 ICC 找不到（meta 记录：%r）；请用 --icc 指定'
+                  % ((meta.get('icc') or {}).get('path'),), file=sys.stderr)
     if not icc:
         print('[错误] 需要目标 ICC：用 --icc 指定，或 --lut-dir 指向由该 ICC 构建的 LUT 目录',
               file=sys.stderr)

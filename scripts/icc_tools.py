@@ -29,6 +29,71 @@ def md5_of(path):
     return h.hexdigest()
 
 
+def portable_path(path, roots):
+    """把绝对路径尽量写成可移植形式（不泄露用户名、换机器仍可解析）。
+
+    在 roots 之一内部 → 相对该 root 的 POSIX 路径（如 scripts/JapanColor2001Coated.icc）；
+    否则 → 仅文件名（配合 md5 仍能识别是哪个 ICC）。
+    """
+    if not path:
+        return ''
+    p = os.path.abspath(path)
+    for r in roots:
+        if not r:
+            continue
+        r = os.path.abspath(r)
+        try:
+            rel = os.path.relpath(p, r)
+        except ValueError:
+            continue
+        if rel and not rel.startswith('..'):
+            return rel.replace(os.sep, '/')
+    return os.path.basename(p)
+
+
+def resolve_icc(icc_meta, roots):
+    """从 LUT meta 的 icc 段解析可用的 ICC 绝对路径（可移植，不依赖构建机路径）。
+
+    meta 里的 `path` 可能是相对路径（v1.3.7 起）或旧版绝对路径；`name` 是文件名。
+    依次尝试：
+      1. path 为绝对路径且存在；
+      2. path 为相对路径 → 相对每个 root 及其上一级解析；
+      3. name（或 path 的 basename）→ 在每个 root 的 . / .. / scripts / ../scripts 下找。
+    找到返回绝对路径，否则 None。
+    """
+    d = icc_meta or {}
+    path = (d.get('path') or '').strip()
+    name = (d.get('name') or '').strip() or (os.path.basename(path) if path else '')
+    cands = []
+    if path:
+        if os.path.isabs(path):
+            cands.append(path)
+        else:
+            for r in roots:
+                if not r:
+                    continue
+                cands.append(os.path.join(r, path))
+                cands.append(os.path.join(r, '..', path))
+    if name:
+        for r in roots:
+            if not r:
+                continue
+            for sub in ('.', '..', 'scripts', os.path.join('..', 'scripts')):
+                cands.append(os.path.join(r, sub, name))
+    seen = set()
+    for c in cands:
+        try:
+            c = os.path.abspath(c)
+        except Exception:
+            continue
+        if c in seen:
+            continue
+        seen.add(c)
+        if os.path.isfile(c):
+            return c
+    return None
+
+
 def describe(path):
     """返回 ICC 的基本信息（不依赖 lcms 也能跑；失败时字段为 None）。"""
     from lcms16 import LCMS

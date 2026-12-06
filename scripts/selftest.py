@@ -73,8 +73,10 @@ def _find_icc(argv):
             mp = os.path.join(ld, name, 'meta.json')
             try:
                 with open(mp, encoding='utf-8') as fh:
-                    icc = json.load(fh).get('icc', {}).get('path')
-                if icc and os.path.isfile(icc):
+                    import icc_tools
+                    icc = icc_tools.resolve_icc(json.load(fh).get('icc'),
+                                                [base, ROOT, HERE, ld])
+                if icc:
                     return icc
             except Exception:
                 pass

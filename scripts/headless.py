@@ -65,18 +65,25 @@ def _find_target(args):
                     continue
                 lut_dir = os.path.join(ld, name)
                 if not icc:
-                    icc = (meta.get('icc') or {}).get('path')
+                    import icc_tools
+                    icc = icc_tools.resolve_icc(meta.get('icc'),
+                                               [root, os.path.dirname(root), lut_dir,
+                                                os.path.dirname(lut_dir), os.getcwd()])
                 break
             if lut_dir:
                 break
     if not lut_dir:
         return None, None
     if not icc or not os.path.isfile(icc):
-        # 回退：meta 里的 icc 路径失效时，找同目录的 .icc
-        for cand in (os.path.join(os.path.dirname(lut_dir), '..', 'JapanColor2001Coated.icc'),):
-            if os.path.isfile(cand):
-                icc = os.path.abspath(cand)
-                break
+        # 额外兜底：LUT 目录同级放着的任意唯一 .icc（用户把 ICC 和 luts/ 拷到一起时）
+        parent = os.path.dirname(lut_dir)
+        cands = []
+        for d in (parent, os.path.dirname(parent)):
+            if os.path.isdir(d):
+                cands += [os.path.join(d, f) for f in os.listdir(d)
+                          if f.lower().endswith(('.icc', '.icm'))]
+        if len(cands) == 1:
+            icc = os.path.abspath(cands[0])
     if not icc or not os.path.isfile(icc):
         return None, lut_dir
     return icc, lut_dir
