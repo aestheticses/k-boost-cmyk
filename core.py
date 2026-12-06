@@ -326,8 +326,18 @@ STEP_SOFTEN_ENABLE = os.environ.get('KBOOST_STEP_SOFTEN', '1') not in ('0', 'fal
 STEP_SOFTEN_DEAD = 192
 
 
+def _u8_to_u16(rgb8):
+    """uint8 RGB → uint16（0..65535，值为 257 的整数倍）。只升位不量化。"""
+    return (rgb8.astype(np.float32) * 257.0).round().astype(np.uint16)
+
+
+def _clip_u16(f):
+    """float 数组 → uint16（裁到 0..65535 并取整）。"""
+    return np.clip(f, 0.0, 65535.0).round().astype(np.uint16)
+
+
 def _step_soften(rgb8, dead=STEP_SOFTEN_DEAD):
-    """台阶软化：8bit → 16bit 分频软阈值 → 8bit。返回同尺寸 uint8。
+    """台阶软化：8bit → 16bit 分频软阈值 → **uint16**（v1.3.8 起不降位）。
 
     v1.3.1：三条路径统一改为「先降采样 4× 做低通，再上采样回原尺寸」。
     台阶软化只关心低频成分（软阈值 ±0.75 码），4× 降采样无损：
@@ -338,12 +348,15 @@ def _step_soften(rgb8, dead=STEP_SOFTEN_DEAD):
     ImageFilter.GaussianBlur（只接受 L/RGB 8bit），抛 ValueError 被 except 吞掉，
     在 exe（纯 CPU）里台阶软化从未生效（实测输出==输入）。现在改为
     先转 8bit 'L' 模式做低通，再回 16bit 域做软阈值与重建。
+
+    v1.3.8：返回 uint16（0..65535 斜坡），不再 round 回 8bit——下游在 16bit 域继续
+    加噪点/提亮，只在最终抖动之后做一次 8bit 量化。
     """
     H, W = rgb8.shape[:2]
     R = int(round(max(H, W) / 200.0 + 10))
     S = R / 3.0
     if R < 2 or H < 8 or W < 8:
-        return rgb8
+        return _u8_to_u16(rgb8)
     SC = 4
     h, w = max(2, H // SC), max(2, W // SC)
     Rs = max(1, int(round(R / SC)))
@@ -370,8 +383,8 @@ def _step_soften(rgb8, dead=STEP_SOFTEN_DEAD):
         high = t - low
         high = torch.sign(high) * torch.clamp(torch.abs(high) - dead, min=0.0)
         out = torch.clamp(low + high, 0, 65535)
-        o = np.clip(np.round(out.squeeze(0).permute(1, 2, 0).cpu().numpy() / 257.0), 0, 255)
-        return o.astype(np.uint8)
+        o = np.clip(np.round(out.squeeze(0).permute(1, 2, 0).cpu().numpy()), 0, 65535)
+        return o.astype(np.uint16)
     except Exception:
         pass
     # ---- CPU 回退：numpy 降采样低通（exe 里既没 torch 也没 cv2 时靠这条）----
@@ -405,9 +418,9 @@ def _step_soften(rgb8, dead=STEP_SOFTEN_DEAD):
         high = img16 - low
         high = np.sign(high) * np.maximum(np.abs(high) - dead, 0.0)
         out = np.clip(low + high, 0, 65535)
-        return np.clip(np.round(out / 257.0), 0, 255).astype(np.uint8)
+        return np.clip(np.round(out), 0, 65535).astype(np.uint16)
     except Exception:
-        return rgb8
+        return _u8_to_u16(rgb8)
 
 
 # 全局只读资源（线程安全）
@@ -1213,23 +1226,32 @@ def process_colors(rgb, icc_bytes, is_cmyk=False, src_lab_samp=None, low_sat_rat
             _rng = np.random.default_rng(0)
             lab0 += _rng.uniform(-_noise_lab, _noise_lab, lab0.shape).astype(np.float32)
     else:
-        # RGB 源（或 CMYK 源·源 A2B 失败的回退）：先 RGB 提亮（仅 RGB 源）→ 台阶软化
+        # RGB 源（或 CMYK 源·源 A2B 失败的回退）：**台阶软化 → 加噪点 → 暗部提亮 → A2B**
         # → **只做一次**全图 A2B。
-        # v1.3.1：旧实现先算一次 lab0，软化后又重算一次；第一次结果只有「采样缺失」兜底
-        # 分支会用到，而 RGB 源必有采样 → 那次 A2B 恒被丢弃（实测 12.8MP 白花 1.5s）。
-        # is_cmyk=True 时不做曲线提亮（文档承诺；旧实现回退路径会误加提亮）。
+        # v1.3.8：顺序与位深都改了。8bit 源从软化到提亮全程 16bit（软化出斜坡、噪点在 16bit 域、
+        #   提亮也在 16bit 域不重新量化），**输入侧不做任何 8bit 量化**——16bit 直接进 A2B；
+        #   降位只发生在输出编码（源是 8bit 时：Bayer 抖动 → 8bit）。
+        #   v1.3.7 及以前是「8bit 提亮 → 8bit 软化 → 16bit 加噪」：提亮与软化各自 round 回 8bit，
+        #   等于在 8bit 域量化三次，软化辛苦算出的斜坡出门就被拍平，后一步噪点只能补、补不回形状。
+        #   先软化后提亮也是刻意的：提亮是非线性重映射（[anchor,40]→[12,40]），会把原始台阶的
+        #   间距压缩、位置移动；先软原始台阶再在 16bit 域提亮才干净。
+        # is_cmyk=True 时不做曲线提亮（文档承诺）。
         if _is16:
             _rgb_in = bf.apply_rgb_add_curve16(rgb) if (_rgb_lighten and not is_cmyk) else rgb
-            # 原生 16bit：不做台阶软化、不加噪点，直接 16bit Lab
+            # 原生 16bit：不做台阶软化、不加噪点、不降位，直接 16bit Lab
             lab0 = kb.rgb16_to_lab(_rgb_in)
         else:
-            _rgb_in = bf.apply_rgb_add_curve(rgb) if (_rgb_lighten and not is_cmyk) else rgb
-            if _soft_on and (src_cmyk is None):
-                try:
-                    _rgb_in = _step_soften(_rgb_in)
-                except Exception:
-                    pass
-            lab0 = kb.rgb8_to_lab(_rgb_in, noise=_noise_lv, seed=0)
+            _rgb16 = _step_soften(rgb) if (_soft_on and src_cmyk is None) else _u8_to_u16(rgb)
+            if _noise_lv > 0:
+                _rng = np.random.default_rng(0)
+                _rgb16 = _clip_u16(
+                    _rgb16.astype(np.float32)
+                    + _rng.uniform(-_noise_lv, _noise_lv, _rgb16.shape).astype(np.float32) * 65535.0)
+            if _rgb_lighten and not is_cmyk:
+                _rgb16 = bf.apply_rgb_add_curve16(_rgb16)
+            # 输入侧**不做** 8bit 量化：16bit 斜坡直接进 A2B。降位只发生在输出编码
+            # （源是 8bit 时：Bayer 抖动 → 8bit，见输出段 dither）。
+            lab0 = kb.rgb16_to_lab(_rgb16)
     # 采样索引（~30 万点）
     step = max(1, int(np.sqrt((H * W) / 300000.0)))
     ys = np.arange(0, H, step)
