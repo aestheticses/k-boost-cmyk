@@ -50,15 +50,15 @@ This tool does not take that route: it **solves Lab→CMYK directly** and stores
 
 ## 两个版本 ｜ Two editions
 
-**当前分支是源码版**（`main`）：面向自己跑程序的用户 —— 命令行 + GUI 图形界面，可以自己打包 Windows exe（Release 里也有现成 exe 可下）。
+**当前分支是 Skill 版**（`skill`）：DeepSeek Harness 技能包格式。把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调 `cli/` 与 `scripts/`。**Skill 版（源码运行）可以用 GPU 加速**：装 torch 即启用，LUT 插值与台阶软化走 GPU，大图明显更快（详见「安装」）。
 
-**This branch is the source edition** (`main`): for people who run it themselves — CLI + GUI, plus a packaged Windows exe in Releases.
+**This branch is the Skill edition** (`skill`): a DeepSeek Harness skill package. Drop the folder into `~/.dsh/skills/k-boost-cmyk/`, then ask the agent to "K-boost these images"; it follows `SKILL.md` and drives `cli/` + `scripts/` for you. **The Skill edition (running from source) supports GPU acceleration**: install torch and LUT interpolation plus step softening run on GPU — a big win on large images (see Install).
 
-**Skill 版**（`skill` 分支）：DeepSeek Harness 技能包格式。切到该分支，把目录放进 `~/.dsh/skills/k-boost-cmyk/`，之后对 AI 说「提黑保色」或「把这几张转 Japan CMYK」即可，模型会按 `SKILL.md` 的流程调脚本。
+**源码版**（`main` 分支）：面向自己跑程序的用户 —— 命令行 + GUI 图形界面，可以自己打包 Windows exe（Release 里也有现成 exe 可下）。
 
-**Skill edition** (`skill` branch): a DeepSeek Harness skill package. Switch to that branch, drop the folder into `~/.dsh/skills/k-boost-cmyk/`, then ask the agent to "K-boost these images"; it follows `SKILL.md` and drives the scripts for you.
+**Source edition** (`main` branch): for people who run it themselves — CLI + GUI, plus a packaged Windows exe in Releases.
 
-> 两个分支的**代码完全一致**，差别只在 `SKILL.md`（技能说明书）与 README 里这段说明。
+> 两个分支的**代码完全一致**，差别只在 `SKILL.md`（技能说明书）和 README 里这段说明。
 > **The code is identical on both branches**; only `SKILL.md` (the skill instructions) and this section differ.
 
 九图对比：上排是图像效果（两张 CMYK 都用**绝对比色**转回 RGB 以便公平对比）；中排是原图灰度与两张 K 版（**K 值越大显示越黑**）；下排是原图 B 通道与两张青版（**青墨越多显示越黑**）——本工具把青版换成黑版的效果一眼可见。标准转换 = 相对比色、无黑场补偿。
@@ -66,12 +66,6 @@ This tool does not take that route: it **solves Lab→CMYK directly** and stores
 Nine-panel comparison: the top row is the rendered result (both CMYK images converted back to RGB with **absolute colorimetric** for a fair comparison); the middle row is the original's grey plus the two K plates (**larger K renders darker**); the bottom row is the original's B channel plus the two C plates (**more cyan ink renders darker**) — the swap of cyan for black is visible at a glance. "Standard" means relative colorimetric, no black point compensation.
 
 ![标准转换 vs 本工具转换（九图对比）](docs/images/plates-compare.png)
-
-**中性灰在四种处理下的 K 值**：lo 路线几乎贴着最大黑走，hi 路线亮部克制、暗部加黑，ICC 默认分色亮部完全不用黑版（5% 一格刻度、20% 标签）。
-
-**K value of a neutral gray under four treatments**: the lo path tracks max GCR closely; hi stays low in highlights and catches up in shadows; the default ICC separation uses no black at all in highlights (5% ticks, 20% labels).
-
-![中性灰 → K 值 ｜ Neutral Gray → K Value](docs/images/gray-k-chart.png)
 
 ![GUI](docs/images/gui.png)
 

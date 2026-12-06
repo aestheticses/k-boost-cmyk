@@ -1,10 +1,12 @@
-# ---- 鏈粨搴撲笉鍒嗗彂 ICC 涓?LUT ----
+# ---- 本仓库不分发 ICC 与 LUT ----
 *.icc
 *.icm
 *.npz
-# 鐢ㄦ埛鑷繁鏋勫缓鐨?LUT 鐩綍
+# 例外：sRGB 色彩空间 profile 是分色链路必需件（不含 ICC 版权限制，3 KB），必须随源码分发
+!scripts/sRGB Color Space Profile.icm
+# 用户自己构建的 LUT 目录
 luts/
-# 鏋勫缓浜х墿 / 鎵撳寘浜х墿
+# 构建产物 / 打包产物
 build/
 dist/
 *.spec.bak
@@ -14,18 +16,18 @@ __pycache__/
 .venv/
 venv/
 
-# 鍐呴儴璧勬枡 / 鏈湴澶囦唤锛堜笉瑕佹彁浜わ級
+# 内部资料 / 本地备份（不要提交）
 *_before_*
 *_v5.1*
 REFERENCE_2027Supplement.md
 PUBLISH_PLAN.md
 
-# 杈撳嚭
+# 输出
 out/
 output/
 _cmyk_app_log.txt
 run_config.json
 
-# 绯荤粺
+# 系统
 Thumbs.db
 .DS_Store
