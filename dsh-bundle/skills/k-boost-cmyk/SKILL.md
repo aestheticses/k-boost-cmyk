@@ -18,8 +18,8 @@ description: 提黑保色转 CMYK —— 按指定印刷条件（用户自备 IC
 - 当前目录里能看到 `cli/`、`scripts/` → **已有工具，跳过本节**（git clone 的完整仓库就是这种）
 - 只装了技能说明书（`~/.dsh/skills/k-boost-cmyk/` 下没有 `cli/`）→ **先下载工具**：
 
-  - **免安装 GUI**：下载 Release 里的 `k-boost-cmyk-v1.3.7.exe`，双击使用（不需要 Python）
-  - **源码树（命令行 / 自己跑）**：下载 Release 里的 `k-boost-cmyk-src-v1.3.7.zip`，解压后：
+  - **免安装 GUI**：下载 Release 里的 `k-boost-cmyk-v1.3.8.exe`，双击使用（不需要 Python）
+  - **源码树（命令行 / 自己跑）**：下载 Release 里的 `k-boost-cmyk-src-v1.3.8.zip`，解压后：
     ```bash
     pip install -r requirements.txt
     ```
@@ -114,7 +114,7 @@ python cli/run.py --out 输出目录 --lut-dir luts/japan2001 \
 
 **三条路线**（按源文件类型）：
 
-1. **RGB 源**：RGB 域暗部提亮 → 16bit 加噪 → A2B 转 Lab → 图级分流 → 台阶软化（仅 RGB 源）→ LUT 查表
+1. **RGB 源**：台阶软化（16bit，输出不降位）→ 加噪点（16bit 域 ±0.3%）→ 暗部提亮（16bit 域）→ A2B 转 Lab（16bit 输入，输入侧不做 8bit 量化）→ 图级分流 → LUT 查表 → 输出（8bit 源：Bayer 抖动 → 8bit）
 2. **CMYK 源 · 同族**（源 ICC 与目标 ICC 的 A2B 中位差 < 1.0）：源 A2B 直接取 Lab（不加噪）→ **固定 lo LUT**（不做图级分流，原图已有真实 K）→ K 不倒退 → 回读 ΔE 熔断
 3. **CMYK 源 · 异族/无 ICC**：源 A2B + Lab 域微扰 → 图级分流 → LUT 查表 → V 判据纯 K 保护
 
