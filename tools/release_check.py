@@ -28,6 +28,15 @@ import json
 import os
 import re
 import shutil
+import sys
+
+# 中文 Windows 控制台是 GBK：某些 stderr/stdout 片段（UTF-8 残片）会让 print 抛
+# UnicodeEncodeError，把真正的 FAIL 原因盖掉。改为不可编码字符替换，不让门禁自己崩。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors='replace')
+    except Exception:
+        pass
 import struct
 import subprocess
 import sys
