@@ -22,7 +22,7 @@ import shutil
 import sys
 import zipfile
 
-VERSION = '1.3.6'
+VERSION = '1.3.7'
 TOP_FILES = [
     'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
     'requirements.txt', 'config.py', 'core.py',

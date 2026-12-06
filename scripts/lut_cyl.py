@@ -495,8 +495,14 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
     # hi 中性灰补 K（掺入 lo 的 K）
     if is_hi:
         _rep(0.80, 'hi 中性灰补 K')
-        NEU_MIX, R_FULL, R_MAX = 1.00, 0.08, 0.22   # v5.13d：最大掺入 100%（原 80%）
-        L_LO, L_HI, L_FADE = 20.0, 70.0, 8.0
+        # v1.3.7：这些值此前被硬编码覆盖，cfg.neutral_* 是死参数（GUI 调了不生效）。
+        # 现在按 cfg 接线；cfg=None（命令行/模块常量路径）时保持旧值 → 结果不变。
+        NEU_MIX = 1.00 if cfg is None else float(cfg.neutral_k_mix)
+        R_FULL = 0.08
+        R_MAX = 0.22 if cfg is None else float(cfg.neutral_r_max)
+        L_LO = 20.0 if cfg is None else float(cfg.neutral_l_lo)
+        L_HI = 70.0 if cfg is None else float(cfg.neutral_l_hi)
+        L_FADE = 8.0 if cfg is None else float(cfg.neutral_l_fade)
         ss = lambda x: np.clip(x, 0, 1) ** 2 * (3 - 2 * np.clip(x, 0, 1))
         wl = ss((Lf - L_LO) / L_FADE) * (1 - ss((Lf - L_HI) / L_FADE))
         wr = 1 - ss((r_rel - R_FULL) / (R_MAX - R_FULL))

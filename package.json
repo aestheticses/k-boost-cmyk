@@ -1,6 +1,6 @@
 {
   "name": "k-boost-cmyk-skill",
-  "version": "1.3.6",
+  "version": "1.3.7",
   "description": "DSH skill bundle: 增强黑版 / 提黑保色转 CMYK（GCR，单色黑为主 + 少量 CMY 修正）——RGB/CMYK → Japan Color 2001 Coated 印刷分色",
   "type": "module",
   "main": "./dsh-bundle/index.js",
