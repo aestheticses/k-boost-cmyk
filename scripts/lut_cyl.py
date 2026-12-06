@@ -53,7 +53,9 @@ HI_CLIMB_STEP = 0.010         # hi 爬山初始步长（× K_lo）
 # 单位；构建时由 _mk_kern3 按当前网格档数比换算成三轴各自的核（A-13：不换算会让
 # 平滑的物理尺度随网格档数漂移，直接改变 K 选择的平滑度与相邻格跳变）。
 SMOOTH_LO = dict(K=(2, 2.4), CMY=(1, 1.0))          # lo: 5³σ2.4 / 3³σ1.0（v5.13ab 加强）
-SMOOTH_HI = dict(K1=(6, 3.6), CMY1=(3, 2.2))        # hi 两步（v5.13q 起 K2/CMY2 已不再执行）
+SMOOTH_HI = dict(K1=(6, 3.6), CMY1=(2, 1.5))        # hi：K1 强平滑 + CMY1 收窄（v1.3.6 起）
+#   流程（用户 2026-12-06 定案）：爬山掺 K0 → K 平滑 → 解一次 CMY → CMY 平滑（本核）→ 输出。
+#   不再做第二次掺 K0 / 第二次 solve；CMY 平滑做最后一步才不会被 solve 抵消。
 
 # 平滑核换算的基准网格（B-01 改档数前 = 120 / 60 / 120）
 _GRID_REF_D = (119.0, 59.0, 120.0)
@@ -568,29 +570,19 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         # v5.13aa：不解 K（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级），
         #   直接用超强平滑后的 K，再用它重解 CMY 恢复配套。
         kk = np.clip(_blur3d(out[..., 3].copy(), *_kK), 0.0, kmax)
-        cmy_new, _ = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
-                               jac_every=2, per_point=True)
+        # v5.13aa：不解 K（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级），
+        #   直接用强平滑后的 K。
+        cmy_new, de_f = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
+                                  jac_every=2, per_point=True)
         cmy_new = cmy_new.reshape(nL2, nC, nH2, 3)
+        # B-07（v1.3.6，用户定案）：K0 只在爬山阶段掺一次（_mk_k），这里**不再掺**；
+        #   也**不再做第二次 solve**。CMY 平滑放在最后一步，保证真正生效。
+        #   旧流程「K 平滑 → 解 CMY → 平滑 CMY → 再掺 K0 → 再解 CMY」的问题：
+        #   第二次 solve 的输出是 (lab,K) 的确定函数，会把上面那次 CMY 平滑整段抵消。
+        #   新流程把 CMY 平滑挪到末尾、并把 CMY1 核从 (3,2.2) 收窄到 (2,1.5)，
+        #   用更小的平滑半径换回一部分节点精度。
         cmy_new = np.stack([_blur3d(cmy_new[..., i], *_kC) for i in range(3)], axis=3)
-        # v5.13aa：不解 K（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级）
-        # v5.13q：去掉后两次平滑（K2 / CMY2），只保留前两次（K1 / CMY1）
-        # v5.13r：解 CMY 前把 K 与 K0 掺入（高亮 100% → L*<=20 0%）
-        _wL2 = np.clip((Lf - 20.0) / 80.0, 0.0, 1.0)
-        _wL2 = (_wL2 * _wL2 * (3.0 - 2.0 * _wL2)).reshape(nL2, nC, nH2)
-        kk2 = np.clip(kk * (1.0 - _wL2) + k0.reshape(nL2, nC, nH2) * _wL2, 0.0, kmax)
-        # B-07（v1.3.5）**实测否决，保持原流程**：上面那次 CMY 平滑会被第二次 _solve
-        #   抵消（solve 的输出是 (lab,K) 的确定函数）。但要「修」它只有两条路，实测都不划算：
-        #   ① BACKLOG 原方案（先掺 K0 再平滑、取消第二次 solve）：K 占比 24.5%→28.1%、
-        #      C=0 列 K 0.466→0.565、可达区 de 0.032→0.264（8x）——K 分布被破坏；
-        #   ② 把 CMY 平滑挪到最后：K 分布恢复，但可达区 de 仍 0.032→0.238（7.5x），
-        #      而 8-bit 邻格差（CMY h p95 7→9）与真实图 ΔE（mean 0.11，插值差 0.0035）
-        #      都没有可测量的改善 → 收益不抵代价。
-        #   结论：CMY 平滑被抵消是**刻意的取舍**（拿一点格点噪声换 7.5x 的节点精度），
-        #   不是 bug；保留原流程，BACKLOG B-07 记为「已评估否决」。
-        cmy_new2, de_f = kb._solve(lab, kk2.reshape(-1), cmy_new.reshape(-1, 3), iters=10,
-                                   jac_every=2, per_point=True)
-        cmy_new2 = cmy_new2.reshape(nL2, nC, nH2, 3)
-        out = np.concatenate([cmy_new2, kk2[..., None]], axis=3)
+        out = np.concatenate([cmy_new, kk[..., None]], axis=3)
     else:
         c2 = sm_lo
         _kK = _mk_kern3(*c2['K'])

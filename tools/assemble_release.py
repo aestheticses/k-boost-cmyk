@@ -22,7 +22,7 @@ import shutil
 import sys
 import zipfile
 
-VERSION = '1.3.5'
+VERSION = '1.3.6'
 TOP_FILES = [
     'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
     'requirements.txt', 'config.py', 'core.py',
@@ -59,8 +59,8 @@ SCRIPTS = [
 DIRS = ['cli', 'docs', 'tools', 'packaging', 'gui', 'dsh-bundle', '.github']
 SKIP_DIRS = {'.git', '__pycache__', '.pytest_cache', '.idea', '.vscode'}
 SKIP_SUFFIX = ('.pyc', '.pyo', '.tmp', '.log')
-# BACKLOG.md 是内部待优化备忘录，不随发布包分发
-SKIP_NAMES = {'Thumbs.db', '.DS_Store', 'BACKLOG.md'}
+# BACKLOG.md / HANDOFF.md 是内部备忘录与交接文档，不随发布包分发
+SKIP_NAMES = {'Thumbs.db', '.DS_Store', 'BACKLOG.md', 'HANDOFF.md'}
 
 
 def _skip(name):
@@ -163,7 +163,7 @@ def assemble(src, rel_root, version=VERSION, copy_exe=True, make_zip=True,
         print('  MISSING 发布版 SKILL.md：%s' % SKILL_PUBLISH)
     pkg_json = dict(PUBLISH_PACKAGE_JSON)
     pkg_json['version'] = version
-    with open(os.path.join(pkg, 'package.json'), 'w', encoding='utf-8') as fh:
+    with open(os.path.join(pkg, 'package.json'), 'w', encoding='utf-8', newline='\n') as fh:
         json.dump(pkg_json, fh, ensure_ascii=False, indent=2)
         fh.write('\n')
     n += 1

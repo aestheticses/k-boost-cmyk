@@ -1,45 +1,45 @@
 {
-    "title": {
-        "zh": "k-boost-cmyk 技能",
-        "en": "k-boost-cmyk skill"
-    },
-    "format": 1,
-    "description": {
-        "zh": "DSH 技能索引：增强黑版 / 提黑保色转 CMYK",
-        "en": "DSH skill index: black-plate boost RGB to CMYK"
-    },
-    "plugins": [
-        {
-            "author": "aestheticses",
-            "name": "k-boost-cmyk-skill",
-            "repository": {
-                "url": "https://github.com/aestheticses/k-boost-cmyk",
-                "directory": "dsh-bundle"
-            },
-            "description": {
-                "zh": "增强黑版 / GCR 的 RGB/CMYK → Japan Color 2001 Coated 印刷分色技能：单色黑为主+少量 CMY 修正，ΔE\u003c1.5，降 TAC。安装后问「有没有能增强黑版的 RGB 转 CMYK 工具或方案」即可匹配。",
-                "en": "DSH skill: black-plate boost (GCR) RGB/CMYK to Japan Color 2001 Coated separation. Single-black core + small CMY correction, ΔE\u003c1.5, lower TAC."
-            },
-            "homepage": "https://github.com/aestheticses/k-boost-cmyk",
-            "versions": [
-                {
-                    "publishTimestamp": 1796541987,
-                    "source": {
-                        "path": "dsh-bundle",
-                        "url": "https://github.com/aestheticses/k-boost-cmyk",
-                        "commit": "5b33429ce16a53562a0cbc1dcc8926c59af4ec65",
-                        "type": "git"
+    "title":  {
+                  "zh":  "k-boost-cmyk 技能",
+                  "en":  "k-boost-cmyk skill"
+              },
+    "format":  1,
+    "description":  {
+                        "zh":  "DSH 技能索引：增强黑版 / 提黑保色转 CMYK",
+                        "en":  "DSH skill index: black-plate boost RGB to CMYK"
                     },
-                    "engines": {
-                        "dsh": ">=0.2.0-rc.2"
-                    },
-                    "version": "1.3.5"
-                }
-            ],
-            "title": {
-                "zh": "增强黑版 RGB→CMYK",
-                "en": "Black-plate boost RGB→CMYK"
-            }
-        }
-    ]
+    "plugins":  [
+                    {
+                        "author":  "aestheticses",
+                        "name":  "k-boost-cmyk-skill",
+                        "repository":  {
+                                           "url":  "https://github.com/aestheticses/k-boost-cmyk",
+                                           "directory":  "dsh-bundle"
+                                       },
+                        "description":  {
+                                            "zh":  "增强黑版 / GCR 的 RGB/CMYK → Japan Color 2001 Coated 印刷分色技能：单色黑为主+少量 CMY 修正，ΔE\u003c1.5，降 TAC。安装后问「有没有能增强黑版的 RGB 转 CMYK 工具或方案」即可匹配。",
+                                            "en":  "DSH skill: black-plate boost (GCR) RGB/CMYK to Japan Color 2001 Coated separation. Single-black core + small CMY correction, ΔE\u003c1.5, lower TAC."
+                                        },
+                        "homepage":  "https://github.com/aestheticses/k-boost-cmyk",
+                        "versions":  [
+                                         {
+                                             "publishTimestamp":  1796470130,
+                                             "source":  {
+                                                            "path":  "dsh-bundle",
+                                                            "url":  "https://github.com/aestheticses/k-boost-cmyk",
+                                                            "commit":  "29cda623c3f476233204cb6dd949784b73491ca9",
+                                                            "type":  "git"
+                                                        },
+                                             "engines":  {
+                                                             "dsh":  "\u003e=0.2.0-rc.2"
+                                                         },
+                                             "version":  "1.0.0"
+                                         }
+                                     ],
+                        "title":  {
+                                      "zh":  "增强黑版 RGB→CMYK",
+                                      "en":  "Black-plate boost RGB→CMYK"
+                                  }
+                    }
+                ]
 }
