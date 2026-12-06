@@ -121,50 +121,12 @@ class KBooster:
         self._build_cmax_pointcloud()
 
     def _build_cmax_pointcloud(self, n=41):
-        """任意目标 ICC 的 Cmax 表：CMYK 立方体表面点云 → 分桶取最大 C* → 邻域填充。
+        """任意目标 ICC 的 Cmax 表（B-06：算法已抽到 lut_cmyk.cmax_pointcloud）。
 
         L 轴 0..100 步 2（51 档）、h 轴 0..354 步 6（60 档），与 `_cmax_at` 的插值网格一致。
         """
-        vals = np.linspace(0.0, 1.0, n)
-        faces = []
-        for ch in range(4):
-            for v in (0.0, 1.0):
-                axes = [vals, vals, vals, vals]
-                axes[ch] = np.array([v])
-                C_, M_, Y_, K_ = np.meshgrid(*axes, indexing='ij')
-                faces.append(np.stack([C_.ravel(), M_.ravel(), Y_.ravel(), K_.ravel()], 1))
-        surf = np.concatenate(faces, 0)
-        lab = self._cmyk2lab(surf)
-        L = lab[:, 0]
-        C = np.hypot(lab[:, 1], lab[:, 2])
-        h = (np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) + 360) % 360
-        NL, NH = 51, 60
-        li = np.clip(np.rint(L / 2.0).astype(int), 0, NL - 1)
-        hj = np.clip(np.rint(h / 6.0).astype(int) % NH, 0, NH - 1)
-        tab = np.full(NL * NH, -1.0)
-        np.maximum.at(tab, li * NH + hj, C)
-        tab = tab.reshape(NL, NH)
-        filled = tab.copy()
-        for _ in range(1, 12):
-            src = filled.copy()
-            for dL in (-1, 0, 1):
-                sl = slice(max(0, dL), NL + min(0, dL))
-                tl = slice(max(0, -dL), NL + min(0, -dL))
-                for dh in (-1, 0, 1):
-                    cand = np.roll(src, -dh, axis=1)[sl, :]
-                    cur = filled[tl, :]
-                    np.maximum(cur, np.where(cur < 0, cand, -1), out=cur)
-            filled = np.where((filled < 0) & (tab >= 0), tab, filled)
-            if (filled >= 0).all():
-                break
-        for i in range(NL):
-            if (filled[i] < 0).any():
-                nearest = min(range(NL),
-                              key=lambda j: abs(j - i) if (filled[j] >= 0).any() else 999)
-                filled[i][filled[i] < 0] = filled[nearest][filled[i] < 0]
-        self._cmax = np.where(filled < 0, 0.0, filled)
-        self._cmax_Lg = np.arange(NL, dtype=np.float64) * 2.0
-        self._cmax_hg = np.arange(NH, dtype=np.float64) * 6.0
+        import lut_cmyk as _L
+        self._cmax, self._cmax_Lg, self._cmax_hg = _L.cmax_pointcloud(self._cmyk2lab, n=n)
         self.cmax_source = 'pointcloud(%.0fs)' % 0.0
 
     def _cmax_at_h(self, L, h):

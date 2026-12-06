@@ -20,12 +20,13 @@ S = os.path.join(ROOT, 'scripts') + os.sep
 datas = [
     (os.path.join(ROOT, 'packaging', 'no_gpu_probe.txt'), '.'),
     (S + 'psd_extra_resources.bin', 'scripts'),
+    (S + 'sRGB Color Space Profile.icm', 'scripts'),
 ]
 binaries = [(S + 'liblcms2-2.dll', 'scripts')]
 hiddenimports = [
     'lcms16', 'kboost', 'pipeline', 'lut_cmyk', 'lut_cyl', 'lut_backend',
     'psdread', 'psdwrite', 'srgb_lab', 'icc_tools', 'build_lut',
-    'core', 'config', 'selftest', 'headless',
+    'core', 'config', 'selftest', 'headless', 'pyspng', 'pngread16',
 ]
 tmp_ret = collect_all('tkinterdnd2')
 datas += tmp_ret[0]

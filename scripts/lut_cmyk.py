@@ -105,6 +105,56 @@ SMOOTH_LO = dict(K=(2, 1.2), CMY=(1, 0.7))
 SMOOTH_HI = dict(K=(3, 1.8), CMY=(2, 1.0))
 
 
+def cmax_pointcloud(cmyk2lab, n=41, NL=51, NH=60, max_rounds=12):
+    """CMYK 立方体表面点云 → 分桶取最大 C* → 邻域填充（B-06：两处拷贝合一）。
+
+    原实现分别内联在 `KBooster._build_cmax_pointcloud`（构建期自动生成 Cmax 表）与
+    `build_cmax.py`（独立重建脚本），算法逐行相同。抽成一处后两边共用，避免「改一边
+    忘另一边」；返回值也与原实现逐位相同（校验方式：对同一 ICC 比较 cmax npz md5）。
+
+    L 轴 0..100 步 2（NL=51 档）、h 轴 0..354 步 6（NH=60 档），与 `_cmax_at_h` 的
+    插值网格一致。返回 (cmax float64 [NL,NH], Lg float64, hg float64)。
+    """
+    vals = np.linspace(0.0, 1.0, n)
+    faces = []
+    for ch in range(4):
+        for v in (0.0, 1.0):
+            axes = [vals, vals, vals, vals]
+            axes[ch] = np.array([v])
+            C_, M_, Y_, K_ = np.meshgrid(*axes, indexing='ij')
+            faces.append(np.stack([C_.ravel(), M_.ravel(), Y_.ravel(), K_.ravel()], 1))
+    surf = np.concatenate(faces, 0)
+    lab = cmyk2lab(surf)
+    L = lab[:, 0]
+    C = np.hypot(lab[:, 1], lab[:, 2])
+    h = (np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) + 360) % 360
+    li = np.clip(np.rint(L / 2.0).astype(int), 0, NL - 1)
+    hj = np.clip(np.rint(h / 6.0).astype(int) % NH, 0, NH - 1)
+    tab = np.full(NL * NH, -1.0)
+    np.maximum.at(tab, li * NH + hj, C)
+    tab = tab.reshape(NL, NH)
+    filled = tab.copy()
+    for _ in range(1, max_rounds):
+        src = filled.copy()
+        for dL in (-1, 0, 1):
+            sl = slice(max(0, dL), NL + min(0, dL))
+            tl = slice(max(0, -dL), NL + min(0, -dL))
+            for dh in (-1, 0, 1):
+                cand = np.roll(src, -dh, axis=1)[sl, :]
+                cur = filled[tl, :]
+                np.maximum(cur, np.where(cur < 0, cand, -1), out=cur)
+        filled = np.where((filled < 0) & (tab >= 0), tab, filled)
+        if (filled >= 0).all():
+            break
+    for i in range(NL):
+        if (filled[i] < 0).any():
+            nearest = min(range(NL),
+                          key=lambda j: abs(j - i) if (filled[j] >= 0).any() else 999)
+            filled[i][filled[i] < 0] = filled[nearest][filled[i] < 0]
+    cmax = np.where(filled < 0, 0.0, filled)
+    return cmax, np.arange(NL, dtype=np.float64) * 2.0, np.arange(NH, dtype=np.float64) * 6.0
+
+
 def _mk_kern(rad, sig):
     x = np.arange(-rad, rad + 1)
     k = np.exp(-(x ** 2) / (2.0 * sig ** 2))

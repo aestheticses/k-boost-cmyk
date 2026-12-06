@@ -16,7 +16,8 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(SPEC)))
 S = os.path.join(ROOT, 'scripts') + os.sep
 
-datas = [(S + 'psd_extra_resources.bin', 'scripts')]
+datas = [(S + 'psd_extra_resources.bin', 'scripts'),
+    (S + 'sRGB Color Space Profile.icm', 'scripts')]
 binaries = [(S + 'liblcms2-2.dll', 'scripts')]
 
 _SKIP_STD = {'antigravity', 'this', 'turtle', 'turtledemo', 'idlelib', 'test',
@@ -43,7 +44,7 @@ for _p in _TORCH_SUBMOD_PKGS:
 hiddenimports = [
     'lcms16', 'kboost', 'pipeline', 'lut_cmyk', 'lut_cyl', 'lut_backend',
     'psdread', 'psdwrite', 'srgb_lab', 'icc_tools', 'build_lut',
-    'core', 'config', 'selftest', 'headless',
+    'core', 'config', 'selftest', 'headless', 'pyspng', 'pngread16',
     'filelock', 'fsspec', 'jinja2',
 ] + _TORCH_STDLIB
 tmp_ret = collect_all('tkinterdnd2')

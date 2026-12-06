@@ -54,7 +54,7 @@ except Exception:
     TkinterDnD = tk.Tk
     DND_FILES = None
 
-APP_VERSION = '1.3.4'
+APP_VERSION = '1.3.5'
 LUT_ROOT = _lut_root()
 
 cfg = config.BoostConfig()

@@ -803,6 +803,87 @@ def _tiff_raw16(page, path, byteorder='<'):
         return page.asarray()
 
 
+def _png_ihdr(path):
+    """读 PNG IHDR → (W, H, bitdepth, colortype)；不是 PNG 返回 None。"""
+    try:
+        import struct
+        with open(path, 'rb') as fh:
+            head = fh.read(33)          # 8 签名 + 4 长度 + 4 'IHDR' + 13 数据 + 4 CRC
+        if not head.startswith(b'\x89PNG\r\n\x1a\n'):
+            return None
+        if len(head) < 33 or head[12:16] != b'IHDR':
+            return None
+        W, H, bd, ct = struct.unpack('>IIBB', head[16:26])
+        return int(W), int(H), int(bd), int(ct)
+    except Exception:
+        return None
+
+
+def _load_png16(path, warns):
+    """16bit PNG → load_image 的 9 元组；非 16bit/不支持返回 None（回退 Pillow 8bit）。
+
+    优先 pyspng（libspng 的 C 解码，12MP 约 0.2s）；pyspng 对 16bit 的输出格式有限制：
+      color_type 0（灰度）→ 返回 GA16（取第 0 通道）
+      color_type 2（RGB）  → 返回 RGBA16（取前 3 通道；tRNS 透明色会体现在 alpha）
+      color_type 6（RGBA） → 返回 RGBA16
+      color_type 4（LA16） → pyspng 报 invalid format，回退纯 Python 解码器 pngread16
+    Pillow 读 16bit RGB PNG 会降成 8bit（其解码器只保留 8bit），所以不能走 Pillow 分支。
+    """
+    ih = _png_ihdr(path)
+    if ih is None:
+        return None
+    W, H, bd, ct = ih
+    if bd != 16 or ct not in (0, 2, 4, 6):
+        return None
+    # 1) pyspng（快）
+    try:
+        import pyspng
+        with open(path, 'rb') as fh:
+            arr = pyspng.load(fh.read())
+        if arr.ndim == 2:
+            arr = arr[..., None]
+        arr = np.ascontiguousarray(arr, np.uint16)
+        if ct == 0:
+            g = arr[..., 0]
+            return (np.stack([g, g, g], -1), np.full((H, W), 65535, np.uint16),
+                    None, warns, False, None, None, None, None)
+        if ct == 2:
+            rgb16 = np.ascontiguousarray(arr[..., :3], np.uint16)
+            a16 = (np.ascontiguousarray(arr[..., 3], np.uint16)
+                   if arr.shape[2] >= 4 else np.full((H, W), 65535, np.uint16))
+            return (rgb16, a16, None, warns, False, None, None, None, None)
+        if ct == 6:
+            rgb16 = np.ascontiguousarray(arr[..., :3], np.uint16)
+            a16 = np.ascontiguousarray(arr[..., 3], np.uint16)
+            return (rgb16, a16, None, warns, False, None, None, None, None)
+    except Exception:
+        pass
+    # 2) 回退：纯 Python 解码器（LA16 等 pyspng 不支持的格式；准确但慢）
+    try:
+        import pngread16
+        got = pngread16.read_png16(path)
+        if got is not None:
+            px, ch, _ = got
+            px = np.ascontiguousarray(px, np.uint16)
+            full = np.full((H, W), 65535, np.uint16)
+            if ch == 1:
+                g = px[..., 0]
+                return (np.stack([g, g, g], -1), full, None, warns, False, None, None, None, None)
+            if ch == 2:
+                g = px[..., 0]
+                return (np.stack([g, g, g], -1), np.ascontiguousarray(px[..., 1], np.uint16),
+                        None, warns, False, None, None, None, None)
+            if ch == 3:
+                return (px, full, None, warns, False, None, None, None, None)
+            if ch == 4:
+                return (np.ascontiguousarray(px[..., :3], np.uint16),
+                        np.ascontiguousarray(px[..., 3], np.uint16),
+                        None, warns, False, None, None, None, None)
+    except Exception:
+        pass
+    return None
+
+
 def _load_ti16(path, warns):
     """16bit TIFF → load_image 的 9 元组（rgb/alpha 为 uint16 = 16bit 标志）。
 
@@ -870,6 +951,10 @@ def load_image(path, use_ps=False):
     # 分色走 16bit Lab，不降位、不加噪、不做 8bit 台阶软化。
     if ext in ('.tif', '.tiff'):
         got = _load_ti16(path, warns)
+        if got is not None:
+            return got
+    if ext == '.png':
+        got = _load_png16(path, warns)
         if got is not None:
             return got
     if ext == '.psd':

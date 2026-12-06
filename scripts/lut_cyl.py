@@ -29,10 +29,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LUT_CYL_LO = os.path.join(HERE, 'lut_cyl_lo.npz')
 LUT_CYL_HI = os.path.join(HERE, 'lut_cyl_hi.npz')
 
-# ---- 出厂网格参数（v5.13 实测最优）----
-N_L, N_H = 120, 120           # L 轴 / h 轴档数
-N_C_IN, N_C_OUT = 60, 5       # C 轴：0~1.0 用 60 档，1.0~1.2 用 5 档
-C_Q = 1.3                     # C_rel 幂刻度指数
+# ---- 出厂网格参数（v1.3.5 B-01：按插值误差 p95 均衡重新分档）----
+# 旧网格 120×65×120 = 936,000 点；新 143×32×102 = 466,752 点（-50.1%）。
+# 依据：真实图加权三轴剩余 p95 —— L 0.089 / C 0.003 / h 0.021（高饱和），
+# 低饱和 L 0.174（L 是唯一短板）。L 143 档把低饱和 L 的 p95 压到 ≈0.12，
+# C/h 保持远低于目标；插值误差只占总 ΔE 的 3~10%，继续加密收益极低。
+N_L, N_H = 143, 102           # L 轴 / h 轴档数
+N_C_IN, N_C_OUT = 27, 5       # C 轴：0~1.0 用 27 档，1.0~1.2 用 5 档
+C_Q = 1.3                     # C_rel 幂刻度指数（低彩度区仍密档，不改）
 C_MAX_OUT = 1.2               # C_rel 上限（超色域兜底带）
 
 # ---- K 搜索参数（v5.13ac：lo 全扫 94 档 → 粗扫 0.05 + 局部细扫 0.01）----
@@ -45,8 +49,24 @@ HI_CLIMB_ITERS = 12           # hi 爬山最大迭代（每迭代 = 一次 _eval
 HI_CLIMB_STEP = 0.010         # hi 爬山初始步长（× K_lo）
 
 # ---- 色域外保护带 / 平滑（构建用）----
+# (radius, sigma) 以**基准网格**（L 119 档距 / C 内层 59 档距 / h 120 档距）的节点为
+# 单位；构建时由 _mk_kern3 按当前网格档数比换算成三轴各自的核（A-13：不换算会让
+# 平滑的物理尺度随网格档数漂移，直接改变 K 选择的平滑度与相邻格跳变）。
 SMOOTH_LO = dict(K=(2, 2.4), CMY=(1, 1.0))          # lo: 5³σ2.4 / 3³σ1.0（v5.13ab 加强）
 SMOOTH_HI = dict(K1=(6, 3.6), CMY1=(3, 2.2))        # hi 两步（v5.13q 起 K2/CMY2 已不再执行）
+
+# 平滑核换算的基准网格（B-01 改档数前 = 120 / 60 / 120）
+_GRID_REF_D = (119.0, 59.0, 120.0)
+C_KERN_RMAX = 9      # C 轴核半径上限：新网格 C 轴仅 32 档，核太大会跨过幂律非均匀段
+
+# ---- 求解迭代（B-02）----
+# 6k 点单次 solve 上 10→6 残差略降（2.083→2.044），但**整条构建链**不是单次 solve：
+# 实测把 lo/hi 降到 6/5 后，143×32×102 网格的节点回读 de 从可达区 0.032 劣化到 0.259
+# （8x），可达区占比 78%→66%。原因是 solve 只是链条第一环，后面还有 K 平滑→重解 CMY、
+# 中性灰补 K、木色回退、TAC 映射，每环都吃初值质量。故**保持旧值**（10/8），
+# 不拿求解精度换速度——构建已经不是瓶颈（新网格整条链 2.3 分钟）。
+LO_SOLVE_ITERS = 10           # lo 粗扫/细扫
+HI_SOLVE_ITERS = 8            # hi 爬山 _eval
 
 # LUT 插值的进程级并发闸：外层 core.process_files_parallel 已按文件开线程池，
 # 内层再按图开 8 线程会超订；把「同时做 numpy 插值的 range 数」限制到 CPU 核数。
@@ -108,9 +128,41 @@ def _blur_axis(a, kern, axis, wrap):
     return out
 
 
-def _blur3d(a, kern):
-    """L/C 轴 edge，h 轴周期 wrap"""
-    return _blur_axis(_blur_axis(_blur_axis(a, kern, 0, False), kern, 1, False), kern, 2, True)
+def _kern_scales(nL=N_L, nH=N_H):
+    """核半径缩放比 = 基准档距 / 当前档距。
+
+    物理半径 R = r × 档距；要保持 R 不变，r 必须随档距同比例放大：
+    r_new = r_old × (d_old / d_new) = r_old × (n_new / n_old)。
+    网格变密（档数多）→ 比 >1 → 核加长；变稀（档数少）→ 比 <1 → 核缩短。
+    基准：L 119 档距 / C 内层 59 档距 / h 120 档距。
+    """
+    return (max(nL - 1, 1) / _GRID_REF_D[0],
+            max(N_C_IN - 1, 1) / _GRID_REF_D[1],
+            float(nH) / _GRID_REF_D[2])
+
+
+def _mk_kern3(rad, sig):
+    """(radius, sigma) 基准网格节点单位 → (kL, kC, kh) 三个一维高斯核。
+
+    L/C/h 三轴档距不同，改档后各轴缩放比也不同；三轴共用一个核会让平滑在 C 轴
+    （档距变化最大）上明显变形。返回核长度与轴档数无关（edge/wrap 填充）。
+    """
+    import lut_cmyk as _L
+    rL, rC, rH = _kern_scales()
+    out = []
+    for r, s_, rmax in ((rad * rL, sig * rL, None),
+                        (rad * rC, sig * rC, C_KERN_RMAX),
+                        (rad * rH, sig * rH, None)):
+        ri = max(1, int(round(r)))
+        if rmax is not None:
+            ri = min(ri, rmax)
+        out.append(_L._mk_kern(ri, max(0.35, float(s_))))
+    return tuple(out)
+
+
+def _blur3d(a, kL, kC, kH):
+    """L/C 轴 edge，h 轴周期 wrap（三轴各自核，见 _mk_kern3）。"""
+    return _blur_axis(_blur_axis(_blur_axis(a, kL, 0, False), kC, 1, False), kH, 2, True)
 
 
 def _icc_fp(kb, tac_base, tac_top, k_max):
@@ -158,7 +210,7 @@ def _check_lo_fp(lo, fp_now, verbose):
 def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None, progress=None):
     """lo 路径 K 搜索（v5.13ac）：粗扫 0.05 + 局部细扫 0.01。
 
-    旧实现对每点按 1%（94 档）全扫 [0, cap]，取「de≤DE_TOL 中 TAC 最小」→ 476 s。
+    旧实现对每点按 1%（94 档）全扫 [0, cap]，取「de≤DE_TOL 中 TAC 最小」→ 476 s（旧 936k 网格）。
     实测（30k 网格点）de≤tol 的可行 K 集合 100% 是单区间，但 min-TAC 只有 92.4%
     落在可行上界（7.7% 在更低 K）→ 纯二分一致率 92.4%，达不到 99.5% 目标，
     故采用任务书第二方案：粗扫定位 TAC/de 最低的粗档，再在该档
@@ -182,7 +234,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None, pro
     coarse_has = np.zeros(Np, bool)
     for ci, cf in enumerate(coarse_fracs):
         k_c = lo_k + cf * w_range
-        cmy_c, de_c = kb._solve(lab, k_c, c0[:, :3], iters=10,
+        cmy_c, de_c = kb._solve(lab, k_c, c0[:, :3], iters=LO_SOLVE_ITERS,
                                 jac_every=2, per_point=True)
         tac_c = cmy_c.sum(1) + k_c
         idx_c = np.round(cf * n1).astype(np.int64)
@@ -210,7 +262,7 @@ def _lo_search(kb, lab, c0, lo_k, hi_k, verbose=False, t0=None, de_tol=None, pro
     for fi, off in enumerate(range(-LO_FINE_PER_SIDE, LO_FINE_PER_SIDE + 1)):
         j = np.clip(coarse_center + off, 0, n1)
         k_t_i = lo_k + (j / n1) * w_range
-        cmy_i, de_i = kb._solve(lab, k_t_i, c0[:, :3], iters=10,
+        cmy_i, de_i = kb._solve(lab, k_t_i, c0[:, :3], iters=LO_SOLVE_ITERS,
                                 jac_every=2, per_point=True)
         tac_i = cmy_i.sum(1) + k_t_i
         m = de_i < best_any_de
@@ -357,7 +409,8 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
         def _eval(k_arr, cmy0, idx):
             """对一个点集求 (S, cmy, de, ke)。v5.13ac：_solve 用 per_point + jac 2。"""
             ke = _mk_k(k_arr, idx)
-            cmy, de = kb._solve(lab[idx], ke, cmy0, iters=8, jac_every=2, per_point=True)
+            cmy, de = kb._solve(lab[idx], ke, cmy0, iters=HI_SOLVE_ITERS, jac_every=2,
+                                per_point=True)
             back = kb._cmyk2lab(np.concatenate([cmy, ke[:, None]], 1))
             return _score(back, ke, idx), cmy, de, ke
 
@@ -399,15 +452,15 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
                 not_imp = ~improved
                 step[idx[not_imp]] *= 0.5
                 act[idx[not_imp & at_bound]] = False
-            return K_cur, S_cur, cmy_cur, de_cur, ke_cur, step
+            return K_cur, S_cur, cmy_cur, de_cur, ke_cur
 
         # v5.13p 双向验证：主方向 + 反方向各爬一次，取 S 更小者
         dirn = np.where(up, 1.0, -1.0)
-        K1, S1, cmy1, de1, ke1, _ = _climb(
+        K1, S1, cmy1, de1, ke1 = _climb(
             np.where(up, kB, kA), np.where(up, SB, SA),
             np.where(up[:, None], cmyB, cmyA), np.where(up, deB, deA),
             np.where(up, keB, keA), dirn)
-        K2, S2, cmy2, de2, ke2, _ = _climb(
+        K2, S2, cmy2, de2, ke2 = _climb(
             np.where(up, kA, kB), np.where(up, SA, SB),
             np.where(up[:, None], cmyA, cmyB), np.where(up, deA, deB),
             np.where(up, keA, keB), -dirn)
@@ -427,12 +480,12 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             print('  爬山完成 %d 点  %.0fs' % (
                 Np, __import__('time').time() - t0), flush=True)
     else:
-        # ---- lo：粗扫 0.1 + 局部细扫 0.01（实现见模块级 _lo_search）----
+        # ---- lo：粗扫 0.05 + 局部细扫 0.01（实现见模块级 _lo_search）----
         def _lo_prog(stage, d, t):
             f = float(d) / max(float(t), 1.0)
             frac = 0.03 + 0.60 * ((0.7 * f) if stage == 'lo_coarse' else (0.7 + 0.3 * f))
             _rep(frac, 'lo 搜索')
-        k_t, cmy, has_ok = _lo_search(kb, lab, c0, lo_k, hi_k, verbose=verbose, t0=t0,
+        k_t, cmy, _has_ok = _lo_search(kb, lab, c0, lo_k, hi_k, verbose=verbose, t0=t0,
                                       de_tol=de_tol, progress=_lo_prog)
 
     # ---- 顺序（v5.13s）：中性灰补 K 在前，木色保护在后 ----
@@ -510,33 +563,46 @@ def build_cyl(which='lo', nL=N_L, nH=N_H, kb=None, out_path=None, verbose=True, 
             print('  平滑已关闭（lut_smooth=False）', flush=True)
     elif is_hi:
         c1 = sm_hi
-        kk = np.clip(_blur3d(out[..., 3].copy(), L._mk_kern(*c1['K1'])), 0.0, kmax)
+        _kK = _mk_kern3(*c1['K1'])
+        _kC = _mk_kern3(*c1['CMY1'])
+        # v5.13aa：不解 K（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级），
+        #   直接用超强平滑后的 K，再用它重解 CMY 恢复配套。
+        kk = np.clip(_blur3d(out[..., 3].copy(), *_kK), 0.0, kmax)
         cmy_new, _ = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
                                jac_every=2, per_point=True)
         cmy_new = cmy_new.reshape(nL2, nC, nH2, 3)
-        cmy_new = np.stack([_blur3d(cmy_new[..., i], L._mk_kern(*c1['CMY1'])) for i in range(3)], axis=3)
-        # v5.13aa：跳过「解 K」（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级）
-        #   直接用 K 超强平滑后的 kk，再用它重解 CMY 恢复配套
-        kk2 = kk.copy()
+        cmy_new = np.stack([_blur3d(cmy_new[..., i], *_kC) for i in range(3)], axis=3)
+        # v5.13aa：不解 K（黄金分割反解在相邻格点不稳定，实测 K 锯齿 4~26 级）
         # v5.13q：去掉后两次平滑（K2 / CMY2），只保留前两次（K1 / CMY1）
         # v5.13r：解 CMY 前把 K 与 K0 掺入（高亮 100% → L*<=20 0%）
         _wL2 = np.clip((Lf - 20.0) / 80.0, 0.0, 1.0)
         _wL2 = (_wL2 * _wL2 * (3.0 - 2.0 * _wL2)).reshape(nL2, nC, nH2)
-        kk2 = np.clip(kk2 * (1.0 - _wL2) + k0.reshape(nL2, nC, nH2) * _wL2, 0.0, kmax)
+        kk2 = np.clip(kk * (1.0 - _wL2) + k0.reshape(nL2, nC, nH2) * _wL2, 0.0, kmax)
+        # B-07（v1.3.5）**实测否决，保持原流程**：上面那次 CMY 平滑会被第二次 _solve
+        #   抵消（solve 的输出是 (lab,K) 的确定函数）。但要「修」它只有两条路，实测都不划算：
+        #   ① BACKLOG 原方案（先掺 K0 再平滑、取消第二次 solve）：K 占比 24.5%→28.1%、
+        #      C=0 列 K 0.466→0.565、可达区 de 0.032→0.264（8x）——K 分布被破坏；
+        #   ② 把 CMY 平滑挪到最后：K 分布恢复，但可达区 de 仍 0.032→0.238（7.5x），
+        #      而 8-bit 邻格差（CMY h p95 7→9）与真实图 ΔE（mean 0.11，插值差 0.0035）
+        #      都没有可测量的改善 → 收益不抵代价。
+        #   结论：CMY 平滑被抵消是**刻意的取舍**（拿一点格点噪声换 7.5x 的节点精度），
+        #   不是 bug；保留原流程，BACKLOG B-07 记为「已评估否决」。
         cmy_new2, de_f = kb._solve(lab, kk2.reshape(-1), cmy_new.reshape(-1, 3), iters=10,
                                    jac_every=2, per_point=True)
         cmy_new2 = cmy_new2.reshape(nL2, nC, nH2, 3)
         out = np.concatenate([cmy_new2, kk2[..., None]], axis=3)
     else:
         c2 = sm_lo
-        kk = np.clip(_blur3d(out[..., 3].copy(), L._mk_kern(*c2['K'])), 0.0, kmax)
+        _kK = _mk_kern3(*c2['K'])
+        _kC = _mk_kern3(*c2['CMY'])
+        kk = np.clip(_blur3d(out[..., 3].copy(), *_kK), 0.0, kmax)
         cmy_new, de_f = kb._solve(lab, kk.reshape(-1), out[..., :3].reshape(-1, 3), iters=10,
                                   jac_every=2, per_point=True)
         cmy_new = cmy_new.reshape(nL2, nC, nH2, 3)
-        cmy_new = np.stack([_blur3d(cmy_new[..., i], L._mk_kern(*c2['CMY'])) for i in range(3)], axis=3)
+        cmy_new = np.stack([_blur3d(cmy_new[..., i], *_kC) for i in range(3)], axis=3)
         out = np.concatenate([cmy_new, kk[..., None]], axis=3)
     # TAC 压缩（v5.13t）：只压「最高的 5%」，压到 330%
-    #   阈值 = TAC 的 P95（离散采样估计，避免 93 万点全排序）
+    #   阈值 = TAC 的 P95（离散采样估计，避免全网格排序；当前网格 466752 点）
     #   —— 不用全图最大 TAC 当阈值（那样一两个极端点会把整片区域拖进压缩）
     # v5.13v：TAC 映射（不是减法）
     #   把 (320%, P95) 线性映射到 (320%, 330%)；超出 P95 的部分按同斜率继续

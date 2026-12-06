@@ -1,7 +1,9 @@
-﻿# ---- 本仓库不分发 ICC 与 LUT ----
+# ---- 本仓库不分发 ICC 与 LUT ----
 *.icc
 *.icm
 *.npz
+# 例外：sRGB 色彩空间 profile 是分色链路必需件（不含 ICC 版权限制，3 KB），必须随源码分发
+!scripts/sRGB Color Space Profile.icm
 # 用户自己构建的 LUT 目录
 luts/
 # 构建产物 / 打包产物
